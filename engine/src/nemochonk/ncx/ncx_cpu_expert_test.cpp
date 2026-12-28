@@ -238,7 +238,7 @@ int main(int argc, char** argv) {
     uint8_t* acc_buf = load(acc_ids, acc_ptr, acc_bytes);
     uint8_t* bench_buf = load(bench_ids, bench_ptr, bench_bytes);
     if (use_mmap) {  // compute straight from the page-cache mapping of the pack (first pass faults the pages in)
-        for (size_t j = 0; j < bench_ids.size(); ++j) bench_ptr[j] = const_cast<uint8_t*>(pk.map) + pk.experts[bench_ids[j]].off;
+        for (size_t j = 0; j < bench_ids.size(); ++j) bench_ptr[j] = const_cast<uint8_t*>(pk.ptr(pk.experts[bench_ids[j]].off));
         std::printf("bench set: slabs read from the pack mmap\n");
     }
     std::printf("loaded %zu acc experts (%.3f GiB) + %zu bench experts (%.3f GiB) in %.1f s\n", acc_ids.size(), acc_bytes / 1073741824.0,

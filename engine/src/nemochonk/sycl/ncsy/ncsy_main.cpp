@@ -264,9 +264,9 @@ static int decode_check(const std::string& pack, const std::string& out) {
     const ncx::Tensor* et = pk.find("sq.e8p_tables");
     if (!et || et->bytes != 2048) { std::fprintf(stderr, "no E8P table\n"); return 1; }
     uint8_t* e8 = sycl::malloc_device<uint8_t>(2048, q);
-    q.memcpy(e8, pk.map + et->off, 2048).wait();
+    q.memcpy(e8, pk.ptr(et->off), 2048).wait();
     std::FILE* f = std::fopen(out.c_str(), "wb");
-    std::fwrite(pk.map + et->off, 1, 2048, f);
+    std::fwrite(pk.ptr(et->off), 1, 2048, f);
     const int N = 4096, K = 768, M = K;
     float* X = sycl::malloc_device<float>(static_cast<size_t>(M) * K, q);
     sycl::half* Xh = sycl::malloc_device<sycl::half>(static_cast<size_t>(M + 64) * K, q);
@@ -284,11 +284,11 @@ static int decode_check(const std::string& pack, const std::string& out) {
         if (!ex) { std::fprintf(stderr, "no expert with w1 codec %d\n", code); continue; }
         const size_t wb = ncsy::mat_bytes(code, N, K);
         uint8_t* W = sycl::malloc_device<uint8_t>(wb + 4096, q);
-        q.memcpy(W, pk.map + ex->off, wb).wait();
+        q.memcpy(W, pk.ptr(ex->off), wb).wait();
         const int nsb = K / 256;
         std::vector<uint8_t> raw;
         auto add = [&](const uint8_t* p, size_t n) { raw.insert(raw.end(), p, p + n); };
-        const uint8_t* hw = pk.map + ex->off;
+        const uint8_t* hw = pk.ptr(ex->off);
         if (code == 9) {
             for (int n = 0; n < 4; ++n) add(hw + static_cast<size_t>(n) * (K / 2), K / 2);
             for (int n = 0; n < 4; ++n) add(hw + static_cast<size_t>(N) * (K / 2) + static_cast<size_t>(n) * (K / 32), K / 32);
@@ -714,6 +714,7 @@ static int strata_entry(int argc, char** argv) {
         else if (a == "--mtp-depth") o.mtp_depth = std::atoi(nx().c_str());
         else if (a == "--dcut") o.dcut = static_cast<float>(std::atof(nx().c_str()));
         else if (a == "--prof") o.prof = true;
+        else if (a == "--model-drive") ncx::set_model_drive(nx());
         else {
             // flags of the CUDA engine that this one has no use for (vision, drafter, second card, CPU experts ...): accepted and ignored, said on stderr
             std::string val;
@@ -746,6 +747,9 @@ int main(int argc, char** argv) {
         std::printf("strata-nemochonk %s (ncsy runtime, NemoChonk .strata v3.1, SYCL)\n", NCSY_VERSION);
         return 0;
     }
+    // Direct info/benchmark entry points dispatch before their normal parser;
+    // apply the second-drive setting here so those entry points honor it too.
+    for (int i = 1; i + 1 < argc; ++i) if (std::string(argv[i]) == "--model-drive") ncx::set_model_drive(argv[++i]);
     for (int i = 1; i < argc; ++i) { const std::string a = argv[i]; if (a == "--serve" || a == "--info" || a == "--model") return strata_entry(argc, argv); }
     for (int i = 1; i + 2 < argc; ++i) if (std::string(argv[i]) == "--decode-check") return decode_check(argv[i + 1], argv[i + 2]);
     for (int i = 1; i + 3 < argc; ++i) if (std::string(argv[i]) == "--bench-i8") return bench_i8(std::atoi(argv[i + 1]), std::atoi(argv[i + 2]), std::atoi(argv[i + 3]));
@@ -782,6 +786,7 @@ int main(int argc, char** argv) {
         else if (a == "--reserve-gib") o.reserve_gib = std::atof(nx().c_str());
         else if (a == "--ram-gib") o.ram_gib = std::atof(nx().c_str());
         else if (a == "--prof") o.prof = true;
+        else if (a == "--model-drive") ncx::set_model_drive(nx());
         else if (a == "--golden") golden = true;
         else if (a == "--golden-decode") golden = golden_decode = true;
         else if (a == "--bench-prefill") bench_prefill = std::atoi(nx().c_str());

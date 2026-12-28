@@ -105,6 +105,7 @@ void print_usage() {
         "  strata-nemochonk --model DIR --port 8080 [--host 127.0.0.1] [options]\n\n"
         "Options:\n"
         "  --model PATH           HF safetensors directory OR GGUF file/directory (auto-detected, native Strata)\n"
+        "  --model-drive D:       Alternate model-file reads with the same path on drive D: (or STRATA_MODEL_DRIVE=D:)\n"
         "  --chat TEXT            User message formatted with Mistral v15 chat + reasoning template\n"
         "  --system TEXT          Optional system prompt for --chat\n"
         "  --reasoning EFFORT     low | high | max | none (default: low)\n"
@@ -147,9 +148,9 @@ void print_usage() {
         "  --image PATH           Image file to attach to --chat (requires --mmproj)\n"
         "  --lookup N             N-gram / suffix lookup min match (0 = off, 3 = recommended)\n"
         "  --lookup-max-t N       Max suffix lookup draft tokens 1..5 (default: 5)\n"
-        "  --ckpt-stride N        Prefix checkpoint every N prompt tokens during prefill, 0 = off (default: 8192)\n"
-        "  --ckpt-max N           Max saved prefix checkpoints, >= 4 (default: auto = max(32, ctx/ckpt-stride))\n"
-        "  --kv-stash N           Keep checkpoints across a short unrelated request: stash <= N KV rows, 0 = off (default: 32768)\n"
+        "  --ckpt-stride N        Prefix checkpoint every N prompt tokens during prefill, 0 = off (default: 8192; env STRATA_NC_CKPT_STRIDE)\n"
+        "  --ckpt-max N           Max saved prefix checkpoints, >= 4 (default: auto; env STRATA_NC_CKPT_MAX)\n"
+        "  --kv-stash N           Keep checkpoints across a short unrelated request: stash <= N KV rows, 0 = off (default: 32768; env STRATA_NC_KV_STASH)\n"
         "  --dump-taps DIR        Dump FP32 layer taps & top-32 logits for parity verification\n"
         "  --bench                Run official pp/tg benchmark sweep\n"
         "  --pp CSV               Prefill lengths for --bench (default: 512,2048)\n"
@@ -768,6 +769,10 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 
 int main(int argc, char** argv) {
     NcEngineOpts opts;
+    // Environment defaults; an explicit CLI option below takes precedence.
+    if (const char* v = std::getenv("STRATA_NC_CKPT_STRIDE")) opts.ckpt_stride = std::max(0, std::atoi(v));
+    if (const char* v = std::getenv("STRATA_NC_CKPT_MAX")) opts.ckpt_max = std::max(4, std::atoi(v));
+    if (const char* v = std::getenv("STRATA_NC_KV_STASH")) opts.kv_stash = std::max(0, std::atoi(v));
     std::string chat_msg, system_msg, prompt_txt, ids_csv, image_path;
     std::string reasoning_effort = "low";
     std::string pp_csv = "512,2048";
@@ -800,6 +805,7 @@ int main(int argc, char** argv) {
         else if (a == "--host") http_cfg.host = nx();
         else if (a == "--served-model-name") http_cfg.served_model_name = nx();
         else if (a == "--model") opts.model_dir = nx();
+        else if (a == "--model-drive") ncx::set_model_drive(nx());
         else if (a == "--chat") chat_msg = nx();
         else if (a == "--system") system_msg = nx();
         else if (a == "--reasoning") reasoning_effort = nx();

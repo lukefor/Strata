@@ -213,7 +213,7 @@ bool mtp_load(Engine& E, const std::string& dmtp5_path) {
             const uint64_t off_rel = static_cast<uint64_t>(ji->get("offset")->i64());
             if (pk.sec_off[2] + off_rel + 32768ull * 4 <= pk.size) {
                 mtp_ids32k.resize(32768);
-                std::memcpy(mtp_ids32k.data(), pk.map + pk.sec_off[2] + off_rel, 32768 * 4);
+                std::memcpy(mtp_ids32k.data(), pk.ptr(pk.sec_off[2] + off_rel), 32768 * 4);
             }
         }
     }

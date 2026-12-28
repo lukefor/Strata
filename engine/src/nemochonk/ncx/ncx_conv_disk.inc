@@ -1,4 +1,5 @@
-// ncx_conv_disk.inc - disk tier behind the host-RAM conversation cache (--conversation-cache-dir / --conversation-cache-gb).
+// ncx_conv_disk.inc - disk tier behind the host-RAM conversation cache (--conversation-cache-dir / --conversation-cache-gb;
+// environment equivalents: NCX_CONVERSATION_CACHE_DIR / NCX_CONVERSATION_CACHE_GB).
 // Adapted from inkling2/ink_conv_disk.h (same file layout ideas: identity header, token ids, hashed payload, tmp + rename, size cap
 // with least-recently-used eviction, earlier turns of the same chat superseded).  A conversation the RAM cache evicts (or one larger
 // than the RAM cache) is written here instead of being dropped; a request whose prefix is only on disk reads it back into host memory

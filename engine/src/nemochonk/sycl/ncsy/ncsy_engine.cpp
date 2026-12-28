@@ -107,8 +107,8 @@ void Engine::gguf_transpose_expert(int ei, const uint8_t* w1_src, const uint8_t*
 
 void Engine::gguf_split_ptrs(int ei, const uint8_t*& w1_out, const uint8_t*& w2_out) const {
     const ncx::Expert& gx = gpack->experts[static_cast<size_t>(ei)];
-    w1_out = gpack->map + gx.off;
-    w2_out = gpack->map + gx.w2_file_off;
+    w1_out = gpack->ptr(gx.off);
+    w2_out = gpack->ptr(gx.w2_file_off);
 }
 
 void Engine::gguf_stage_expert_host(int ei, uint8_t* dst) const {

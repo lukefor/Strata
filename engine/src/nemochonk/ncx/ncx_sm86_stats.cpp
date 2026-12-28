@@ -31,7 +31,7 @@ int main(int argc, char** argv) {
     for (auto& t : pk.tensors)
         if (t.name.rfind("sq.", 0) == 0) std::printf("tensor %s fmt %s code %d bytes %llu\n", t.name.c_str(), t.fmt.c_str(), t.code, (unsigned long long)t.bytes);
     if (const ncx::Tensor* t = pk.find("sq.expert_profile_strp")) {
-        const uint8_t* p = pk.map + t->off;
+        const uint8_t* p = pk.ptr(t->off);
         std::printf("STRP magic %.4s n %u\n", (const char*)p, *(const uint32_t*)(p + 4));
         double sum = 0, mx = 0;
         const uint32_t n = *(const uint32_t*)(p + 4);
@@ -45,7 +45,7 @@ int main(int argc, char** argv) {
         std::printf("STRP p_hit sum %.3f (per layer %.3f) max %.5f\n", sum, sum / 28.0, mx);
     }
     if (pk.sec_len[2] >= 57344) {  // Section 2 blob 0: strp_prior_f32 [28, 512]
-        const float* f = (const float*)(pk.map + pk.sec_off[2]);
+        const float* f = (const float*)(pk.ptr(pk.sec_off[2]));
         std::printf("Section 2 (len %llu): first floats %.5f %.5f %.5f %.5f\n", (unsigned long long)pk.sec_len[2], f[0], f[1], f[2], f[3]);
         for (int l = 0; l < 3; ++l) { double s = 0, mx = 0; for (int e = 0; e < 512; ++e) { s += f[l * 512 + e]; mx = std::max<double>(mx, f[l * 512 + e]); } std::printf("  layer %d: sum %.4f max %.4f\n", l, s, mx); }
     }

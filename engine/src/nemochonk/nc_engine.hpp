@@ -45,9 +45,9 @@ struct NcEngineOpts {
     bool mtp_sample = true;             // also draft for temperature > 0 (exact speculative sampling, step_mtp_sample)
     int lookup_min_match = 0;           // --lookup N: suffix-lookup min match (0 = off, 3 = recommended)
     int lookup_max_t = 5;               // --lookup-max-t N: max suffix-lookup draft tokens (1..5)
-    int ckpt_stride = 8192;             // --ckpt-stride N: extra prefix checkpoint every N prompt tokens during prefill (0 = off)
-    int ckpt_max = 0;                   // --ckpt-max N: max saved prefix checkpoints (host RAM, ~GDP state each); 0 = auto max(32, ctx/stride)
-    int kv_stash = 32768;               // --kv-stash N: protect checkpoints from a short unrelated request by stashing
+    int ckpt_stride = 8192;             // --ckpt-stride N / STRATA_NC_CKPT_STRIDE=N: extra prefix checkpoint every N prompt tokens (0 = off)
+    int ckpt_max = 0;                   // --ckpt-max N / STRATA_NC_CKPT_MAX=N: max saved prefix checkpoints; 0 = auto max(32, ctx/stride)
+    int kv_stash = 32768;               // --kv-stash N / STRATA_NC_KV_STASH=N: protect checkpoints from a short unrelated request by stashing
                                         // the <= N KV rows it overwrites to host RAM and restoring them after (0 = off)
     bool elastic = false;               // --elastic: CUDA VMM dynamic KV <-> experts borrowing
     int kv_init_tokens = 4096;          // --kv-init: initial mapped KV tokens when elastic=true
