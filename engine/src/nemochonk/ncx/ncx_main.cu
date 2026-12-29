@@ -12,6 +12,13 @@
 //   ncx dumptaps --model PACK --ids ... --taps DIR    streams after every block (first 24 tokens), float32
 #include "nc_kernels.cuh"
 #include "nc_sampling.hpp"
+#include "strata/core/session_cache_options.hpp"
+#if __cplusplus >= 202002L
+#include "strata/core/unified_session_cache.hpp"
+#ifdef PASCAL
+#undef PASCAL  // the header pulls in windows.h, see the note below
+#endif
+#endif
 #include "strata/core/serve_stop_bound.hpp"
 #include "ncx_arch.hpp"
 #include "ncx_prefill_clamp.hpp"
@@ -2983,7 +2990,7 @@ void Engine::setup_experts() {
             // Windows APU (Strix Halo, 890M): the GPU memory IS system RAM, a pinned tier next to the GPU's own share would starve the machine (it hung once).
             // Auto = no pinned tier there (the old behaviour); an explicit --ram-gib still wins.
             if (arch.integrated && !std::getenv("NCX_UMA_RAM_TIER")) ram_budget_gib = 0;
-            // Discrete Windows hosts: try up to 22 GiB on 64 GB+ hosts (the 4-step backoff below handles any WDDM pin ceiling safely),
+            // Discrete Windows hosts: try up to 22 GiB on 64 GB+ hosts (the 8-step backoff below handles any WDDM pin ceiling safely),
             // else cap at 14 GiB and let auto pageable overflow hold the rest.
             else {
                 const double win_pin_cap = avail_gib >= 36.0 ? 22.0 : 14.0;
@@ -3008,22 +3015,26 @@ void Engine::setup_experts() {
         uint64_t budget = (uint64_t)(ram_budget_gib * 1073741824.0);
         if (budget > 0) {
             // Back off cleanly if cudaHostAlloc / cudaMallocHost fails at the initial budget (e.g. OS pin ceiling / RLIMIT_MEMLOCK).
+            // Try smaller slabs as well as smaller budgets: a failed large allocation should not discard all later, smaller experts.
             uint8_t* pin = nullptr;
             bool pin_mapped = false;
             std::vector<int> pinned;
             std::vector<int64_t> offsets;
             uint64_t off = 0;
-            for (int attempt = 0; attempt < 4 && budget >= (1ull << 30); ++attempt) {
+            for (int attempt = 0; attempt < 8 && budget >= (1ull << 30); ++attempt) {
                 offsets.assign(total_experts, -1);
                 pinned.clear();
                 off = 0;
                 for (int g : ram_order) {
-                    if (off + pack.experts[(size_t)g].bytes > budget) break;
+                    if (off + pack.experts[(size_t)g].bytes > budget) continue;
                     offsets[(size_t)g] = (int64_t)off;
                     off += pack.experts[(size_t)g].bytes;
                     pinned.push_back(g);
                 }
-                if (off == 0) break;
+                if (off == 0) {
+                    budget /= 2;  // no slab fits this attempt; try a smaller budget rather than giving up
+                    continue;
+                }
                 cudaError_t alloc_rc = cudaHostAlloc((void**)&pin, (size_t)off, cudaHostAllocMapped);
                 if (alloc_rc == cudaSuccess) { pin_mapped = true; break; }
                 (void)cudaGetLastError();
@@ -3034,7 +3045,9 @@ void Engine::setup_experts() {
                 (void)cudaGetLastError();
                 std::fprintf(stderr, "[ncx] pinned RAM tier: %.2f GiB allocation failed (%s); backing off\n",
                              off / 1073741824.0, cudaGetErrorString(alloc_rc));
-                budget = (off * 3) / 4;
+                // A gentle backoff finds the largest usable tier after a failed allocation.
+                const uint64_t next = (off * 7) / 8;
+                budget = next < off ? next : off - 1;
             }
             if (!pin) {
                 std::fprintf(stderr, "[ncx] pinned RAM tier: unavailable; experts remain on pageable/PACK\n");
@@ -5798,12 +5811,40 @@ int main(int argc, char** argv) {
         cudaSetDeviceFlags(fl);
     }
     int cpu_experts_arg = -1, prefix_cache_arg = 1, max_ckpts_arg = 12;
-    int conv_cache_mib_arg = -1, conv_cache_slots_arg = 12, conv_cache_min_tokens_arg = 1024;  // P09: -1 = auto (40% of free RAM up to 8 GiB, smaller on UMA); --conversation-cache-mib 0 disables
-    std::string conv_cache_dir_arg;
-    double conv_cache_gb_arg = 0.0;
-    // Environment defaults; explicit --conversation-cache-* flags below win.
-    if (const char* dir = std::getenv("NCX_CONVERSATION_CACHE_DIR")) conv_cache_dir_arg = dir;
-    if (const char* gb = std::getenv("NCX_CONVERSATION_CACHE_GB")) conv_cache_gb_arg = std::atof(gb);
+    strata::core::SessionCacheOptions cache_options;
+    int conv_cache_mib_arg = -1, conv_cache_slots_arg = -1, conv_cache_min_tokens_arg = -1;  // P09: -1 = auto (40% of free RAM up to 8 GiB, smaller on UMA); --conversation-cache-mib 0 disables
+    // Environment defaults for every NCX conversation-cache-*/conversation-spill-* switch.
+    // CLI parsing below runs afterwards, so an explicit flag takes precedence.
+    if (const char* v = std::getenv("NCX_CONVERSATION_CACHE_MIB")) conv_cache_mib_arg = std::atoi(v);
+    if (const char* v = std::getenv("NCX_CONVERSATION_CACHE_SLOTS")) {
+        conv_cache_slots_arg = std::atoi(v);
+        cache_options.conversation_cache_slots = conv_cache_slots_arg;
+    }
+    if (const char* v = std::getenv("NCX_CONVERSATION_CACHE_MIN_TOKENS")) {
+        conv_cache_min_tokens_arg = std::atoi(v);
+        cache_options.conversation_cache_min_tokens = conv_cache_min_tokens_arg;
+    }
+    if (const char* v = std::getenv("NCX_CONVERSATION_CACHE_DIR")) cache_options.conversation_cache_dir = v;
+    if (const char* v = std::getenv("NCX_CONVERSATION_CACHE_GB")) {
+        const double mib = std::atof(v) * 1024.0;  // compatibility alias for --conversation-cache-disk-mib
+        cache_options.conversation_cache_disk_mib = mib > 0 ? (int)std::min(mib, 2147483647.0) : 0;
+    }
+    if (const char* v = std::getenv("NCX_CONVERSATION_CACHE_DISK_MIB")) cache_options.conversation_cache_disk_mib = std::atoi(v);
+    if (const char* v = std::getenv("NCX_CONVERSATION_CACHE_MIN_FREE_MIB")) cache_options.conversation_cache_min_free_mib = std::atoi(v);
+    if (const char* v = std::getenv("NCX_CONVERSATION_SPILL_DIR")) {
+        cache_options.conversation_cache_dir = v;
+        cache_options.spill_options = true;
+    }
+    if (const char* v = std::getenv("NCX_CONVERSATION_SPILL_MIB")) {
+        cache_options.conversation_spill_mib = std::atoll(v);
+        cache_options.spill_options = true;
+    }
+    if (const char* v = std::getenv("NCX_CONVERSATION_SPILL_PERSIST")) {
+        const bool off = std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "no") == 0;
+        cache_options.conversation_spill_persist = !off;
+    }
+    if (const char* v = std::getenv("NCX_CONVERSATION_SPILL_IDLE_S")) cache_options.conversation_spill_idle_s = std::atoi(v);
+    if (const char* v = std::getenv("NCX_SESSION_MIN_FREE_MIB")) cache_options.session_min_free_mib = std::atoi(v);
     std::string predict_arg;
     int spec_arg = -1;
     bool no_mtp_arg = false, no_look_arg = false, no_pred_arg = false;
@@ -5873,11 +5914,42 @@ int main(int argc, char** argv) {
         else if (a == "--cpu-experts") cpu_experts_arg = std::atoi(nx().c_str());
         else if (a == "--prefix-cache") prefix_cache_arg = std::atoi(nx().c_str());
         else if (a == "--max-ckpts") max_ckpts_arg = std::atoi(nx().c_str());
-        else if (a == "--conversation-cache-mib") conv_cache_mib_arg = std::atoi(nx().c_str());
-        else if (a == "--conversation-cache-slots") conv_cache_slots_arg = std::atoi(nx().c_str());
-        else if (a == "--conversation-cache-min-tokens") conv_cache_min_tokens_arg = std::atoi(nx().c_str());
-        else if (a == "--conversation-cache-dir") conv_cache_dir_arg = nx();
-        else if (a == "--conversation-cache-gb") conv_cache_gb_arg = std::atof(nx().c_str());
+        else if (a == "--conversation-cache-gb") {
+            const double mib = std::atof(nx().c_str()) * 1024.0;  // compatibility alias for --conversation-cache-disk-mib
+            cache_options.conversation_cache_disk_mib = mib > 0 ? (int)std::min(mib, 2147483647.0) : 0;
+        }
+#if __cplusplus >= 202002L
+        else if (a == "--conversation-spill-persist") cache_options.conversation_spill_persist = true;
+        else if (a == "--conversation-cache-dir" || a == "--conversation-cache-disk-mib" ||
+                 a == "--conversation-cache-min-free-mib" || a == "--conversation-spill-dir" ||
+                 a == "--conversation-spill-mib" || a == "--conversation-spill-idle-s" || a == "--session-min-free-mib") {
+            try {
+                cache_options.parse_cache_option(a, nx().c_str());
+            } catch (const std::exception&) {
+                std::fprintf(stderr, "ncx: invalid value for %s\n", a.c_str());
+                return 2;
+            }
+        }
+#else
+        else if (a == "--conversation-spill-persist" || a == "--conversation-cache-dir" || a == "--conversation-cache-disk-mib" ||
+                 a == "--conversation-cache-min-free-mib" || a == "--conversation-spill-dir" ||
+                 a == "--conversation-spill-mib" || a == "--conversation-spill-idle-s" || a == "--session-min-free-mib") {
+            std::fprintf(stderr, "ncx: unified caching requires a C++20 build\n");
+            return 2;
+        }
+#endif
+        else if (a == "--conversation-cache-mib" || a == "--conversation-cache-slots" ||
+                 a == "--conversation-cache-min-tokens") {
+            try {
+                const int value = strata::core::SessionCacheOptions::number(a, nx());
+                if (a == "--conversation-cache-mib") conv_cache_mib_arg = value;
+                else if (a == "--conversation-cache-slots") conv_cache_slots_arg = value;
+                else conv_cache_min_tokens_arg = value;
+            } catch (const std::exception& ex) {
+                std::fprintf(stderr, "ncx: %s\n", ex.what());
+                return 2;
+            }
+        }
         else if (a == "--vision") vision_pack = nx();
         else if (a == "--vision-mode") vision_mode = nx();
         else if (a == "--image") image_path = nx();
@@ -6079,12 +6151,15 @@ int main(int argc, char** argv) {
         }
         g_serve_spec = spec_arg >= 0 ? spec_arg : (e.peer_pool ? (local_covered_hit >= 0.40 ? 1 : 0) : ((covered_hit >= 0.40 || (!e.cpool && e.acfg.spec_mtp)) ? 1 : 0));
         if (g_serve_spec) gdp_hist_setup(e);
+        cache_options.resolve_spill_dir(e.pack.path);
+        if (conv_cache_slots_arg < 0) conv_cache_slots_arg = cache_options.use_spill() ? 4 : 12;
+        if (conv_cache_min_tokens_arg < 0) conv_cache_min_tokens_arg = cache_options.use_spill() ? 0 : 1024;
         if (conv_cache_mib_arg < 0) {
             // P09: auto RAM conversation cache (matching core/conversation_memory.hpp:140-148: 40% of free RAM up to 8 GiB, smaller on UMA, off below 1 GiB).
             ncx_trim_working_set();
             const double avail_b = ncx_host_avail_bytes();
             const int64_t avail_mib = (int64_t)(avail_b / 1048576.0);
-            const int64_t floor_mib = (e.arch.integrated ? 4096 : 2048) + (e.vision_loaded_cpu ? 2048 : 0);
+            const int64_t floor_mib = cache_options.use_spill() ? cache_options.conversation_cache_min_free_mib : (e.arch.integrated ? 4096 : 2048) + (e.vision_loaded_cpu ? 2048 : 0);
             const int64_t usable = avail_mib - floor_mib;
             int64_t mib = 0;
             if (usable > 0) {
@@ -6098,19 +6173,26 @@ int main(int argc, char** argv) {
                              conv_cache_mib_arg, avail_b / 1073741824.0, e.arch.integrated ? ", UMA" : "");
         }
         std::fprintf(stderr, "[ncx] serve: speculative decode %s (experts in VRAM %.0f%%, expected hit mass %.0f%%)\n", g_serve_spec ? "on" : "off", 100.0 * covered, 100.0 * covered_hit);
-        std::string conv_identity;
-        if (!conv_cache_dir_arg.empty()) {  // what the bytes of a parked conversation depend on: this build, the model and drafter files
-            std::error_code fec;
-            conv_identity = std::string("strata-nemochonk ") + NCX_VERSION + " built " + __DATE__ + " " + __TIME__ + " model " + model + " " +
-                            std::to_string((unsigned long long)std::filesystem::file_size(model, fec)) + " dmtp " + dmtp_path;
-            if (!vision_pack.empty()) {  // the KV of a conversation with pictures also depends on the encoder that made their rows
-                const char* tile = std::getenv("NCX_VISION_QUERY_TILE");
-                conv_identity += " vision " + vision_pack + " " + std::to_string((unsigned long long)std::filesystem::file_size(vision_pack, fec)) +
-                                 " tile " + std::to_string(tile ? std::atoi(tile) : 0);
-            }
+        cache_options.conversation_cache_mib = conv_cache_mib_arg;
+        // Keep the shared options in step with explicit CLI values (which override the environment defaults above).
+        if (conv_cache_slots_arg >= 0) cache_options.conversation_cache_slots = conv_cache_slots_arg;
+        if (conv_cache_min_tokens_arg >= 0) cache_options.conversation_cache_min_tokens = conv_cache_min_tokens_arg;
+        try {
+            cache_options.validate_cache_options();
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr, "ncx: %s\n", ex.what());
+            return 2;
         }
+        uint64_t model_key = 0;
+#if __cplusplus >= 202002L
+        if (cache_options.conversation_spill_persist) {
+            model_key = strata::core::session_file_key(e.pack.path, 0x4e4358000001ull);
+            model_key = strata::core::session_file_key(dmtp_path, model_key);
+            model_key = strata::core::session_file_key(vision_pack, model_key);
+        }
+#endif
         return run_serve_ncx(e, tmax, prefix_cache_arg != 0, max_ckpts_arg, vision_pack.empty() ? nullptr : &vision_enc,
-                             vision_pack, conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg, conv_cache_dir_arg, conv_cache_gb_arg, conv_identity);
+                             vision_pack, conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg, &cache_options, model_key);
     }
     if (cmd == "image") {
         // image --vision VPACK [--vision-mode auto|gpu|cpu] --image PATH --ids-file F (prompt ids with the [IMG]=10 placeholders) --gen N
