@@ -3045,8 +3045,8 @@ void Engine::setup_experts() {
                 (void)cudaGetLastError();
                 std::fprintf(stderr, "[ncx] pinned RAM tier: %.2f GiB allocation failed (%s); backing off\n",
                              off / 1073741824.0, cudaGetErrorString(alloc_rc));
-                // A gentle backoff finds the largest usable tier after a failed allocation.
-                const uint64_t next = (off * 7) / 8;
+                // Retry at 99% of the failed allocation to find the largest usable tier.
+                const uint64_t next = (off * 99) / 100;
                 budget = next < off ? next : off - 1;
             }
             if (!pin) {
