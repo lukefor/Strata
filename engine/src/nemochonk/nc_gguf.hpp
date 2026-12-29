@@ -2,10 +2,8 @@
 // Own multi-shard GGUF reader, no external library dependency. Thread-safe POSIX pread() / portable fallback.
 #pragma once
 
-#include "ncx/ncx_pack.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -19,7 +17,6 @@
 
 #ifndef _WIN32
 #include <fcntl.h>
-#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -515,17 +512,10 @@ public:
         for (int fd : fds_) {
             if (fd >= 0) ::close(fd);
         }
-        for (int fd : fds2_) {
-            if (fd >= 0) ::close(fd);
-        }
 #endif
         fds_.clear();
         shard_paths_.clear();
         shard_sizes_.clear();
-        fds2_.clear();
-        shard_paths2_.clear();
-        shard_sizes2_.clear();
-        read_turn_.store(0, std::memory_order_relaxed);
         meta_.clear();
         tensors_.clear();
     }
@@ -618,9 +608,6 @@ public:
         shard_paths_ = std::move(shards);
         shard_sizes_.assign(shard_paths_.size(), 0);
         fds_.assign(shard_paths_.size(), -1);
-        shard_paths2_.assign(shard_paths_.size(), std::string());
-        shard_sizes2_.assign(shard_paths_.size(), 0);
-        fds2_.assign(shard_paths_.size(), -1);
         for (size_t si = 0; si < shard_paths_.size(); ++si) {
             if (!parse_shard((int)si, shard_paths_[si], err)) {
                 close();
@@ -634,28 +621,6 @@ public:
                 return false;
             }
             fds_[si] = fd;
-#endif
-            const std::string second = ncx::model_drive_alternate(shard_paths_[si]);
-            if (second.empty()) continue;
-#if !defined(_WIN32)
-            int fd2 = ::open(second.c_str(), O_RDONLY);
-            if (fd2 >= 0) {
-                struct stat st2;
-                if (::fstat(fd2, &st2) == 0 && st2.st_size > 0) {
-                    shard_paths2_[si] = second;
-                    shard_sizes2_[si] = (uint64_t)st2.st_size;
-                    fds2_[si] = fd2;
-                } else {
-                    ::close(fd2);
-                }
-            }
-#else
-            std::error_code ec2;
-            const uint64_t size2 = (uint64_t)fs::file_size(second, ec2);
-            if (!ec2) {
-                shard_paths2_[si] = second;
-                shard_sizes2_[si] = size2;
-            }
 #endif
         }
         return true;
@@ -743,10 +708,9 @@ private:
     static constexpr uint64_t kMaxDim        = 1ULL << 40;
     static constexpr int      kMaxArrayDepth = 8;
 
-    std::vector<std::string> shard_paths_, shard_paths2_;
-    std::vector<uint64_t> shard_sizes_, shard_sizes2_;
-    std::vector<int> fds_, fds2_;
-    mutable std::atomic<unsigned> read_turn_{0};
+    std::vector<std::string> shard_paths_;
+    std::vector<uint64_t> shard_sizes_;
+    std::vector<int> fds_;
     std::unordered_map<std::string, GgufMetaVal> meta_;
     std::unordered_map<std::string, GgufTensorInfo> tensors_;
 
@@ -755,34 +719,30 @@ private:
             err = "invalid GGUF shard index";
             return false;
         }
-        const bool second = !shard_paths2_[(size_t)shard_idx].empty() &&
-                            (read_turn_.fetch_add(1, std::memory_order_relaxed) & 1u);
-        const std::string& use_path = second ? shard_paths2_[(size_t)shard_idx] : shard_paths_[(size_t)shard_idx];
-        const uint64_t fsz = second ? shard_sizes2_[(size_t)shard_idx] : shard_sizes_[(size_t)shard_idx];
+        const uint64_t fsz = shard_sizes_[(size_t)shard_idx];
         if (offset > fsz || (uint64_t)nbytes > fsz - offset) {
-            err = "GGUF read out of file bounds on shard " + use_path;
+            err = "GGUF read out of file bounds on shard " + shard_paths_[(size_t)shard_idx];
             return false;
         }
 #ifndef _WIN32
-        int fd = second ? fds2_[(size_t)shard_idx] : fds_[(size_t)shard_idx];
-        if (fd < 0) { err = "GGUF shard is not open: " + use_path; return false; }
+        int fd = fds_[(size_t)shard_idx];
         uint8_t* p = static_cast<uint8_t*>(dst);
         size_t done = 0;
         while (done < nbytes) {
             ssize_t r = ::pread(fd, p + done, nbytes - done, (off_t)(offset + done));
             if (r <= 0) {
-                err = "pread failed on GGUF shard " + use_path;
+                err = "pread failed on GGUF shard " + shard_paths_[(size_t)shard_idx];
                 return false;
             }
             done += (size_t)r;
         }
         return true;
 #else
-        std::ifstream ifs(use_path, std::ios::binary);
-        if (!ifs) { err = "open failed: " + use_path; return false; }
+        std::ifstream ifs(shard_paths_[(size_t)shard_idx], std::ios::binary);
+        if (!ifs) { err = "open failed: " + shard_paths_[(size_t)shard_idx]; return false; }
         ifs.seekg((std::streamoff)offset);
         ifs.read(static_cast<char*>(dst), (std::streamsize)nbytes);
-        if (!ifs) { err = "read failed: " + use_path; return false; }
+        if (!ifs) { err = "read failed: " + shard_paths_[(size_t)shard_idx]; return false; }
         return true;
 #endif
     }

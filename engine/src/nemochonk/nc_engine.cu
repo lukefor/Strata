@@ -952,14 +952,6 @@ struct NcEngine::Impl {
 
     static constexpr size_t kMaxCheckpoints = 4;
     std::vector<PrefixCheckpoint> checkpoints;
-    struct KvStash {
-        bool active = false;
-        int from = 0, to = 0;              // stashed trunk + MTP KV rows [from, to)
-        std::vector<std::vector<uint8_t>> k, v, idx;   // per DSA layer
-        std::vector<uint8_t> mk, mv, midx;             // MTP layer
-        std::vector<int> kv_tokens, mtp_kv_tokens;
-        std::vector<PrefixCheckpoint> checkpoints;
-    } stash;
     NcPrefixKvTracker prefix_kv;
     std::unique_ptr<strata::spec::SuffixDrafter> suffix_drafter;
     size_t suffix_synced_len = 0;
@@ -3853,43 +3845,53 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         bool enable_cold_stage = false;
         int cold_min_t = 32;
         if (Tmax >= 32 && nc_tc_ok(g.sm_version) && impl_->max_eb_total > 0 && !impl_->blocks.empty()) {
+            const int eff_cpu_thr = (opts.cpu_threads > 0) ? opts.cpu_threads : nc_auto_cpu_threads();
             if (pcie_cold_mode > 0) {
                 enable_cold_stage = true;
                 cold_min_t = 32;
+                std::fprintf(stderr, "[nc]   GPU %d cold-expert GPU prefill FORCED ON (STRATA_PCIE_COLD_PREFILL=%d, min_t=%d, CPU=%d thr)\n",
+                             g.dev_id, pcie_cold_mode, cold_min_t, eff_cpu_thr);
+            } else if (pcie_cold_mode == 0) {
+                std::fprintf(stderr, "[nc]   GPU %d cold-expert GPU prefill FORCED OFF (STRATA_PCIE_COLD_PREFILL=0, CPU=%d thr)\n",
+                             g.dev_id, eff_cpu_thr);
             } else if (pcie_cold_mode < 0 && opts.peer_device < 0) {
-                // Quick 2ms 16 MiB pinned H2D PCIe bandwidth probe: PCIe Gen4/5 x16 (>=22 GB/s) beats CPU AVX2;
-                // PCIe Gen3 / x8 (<22 GB/s) or Peer multi-GPU stays on 3-way CPU AVX2 with 0 MiB staging VRAM.
-                constexpr size_t PROBE_B = 16ULL << 20;
+                // Stabilized pinned H2D PCIe bandwidth probe (#11477): warmup + best of 5 x 32 MiB copies so transient
+                // scheduler/PCIe-power-state jitter does not flip cold-expert GPU prefill ON/OFF between starts.
+                constexpr size_t PROBE_B = 32ULL << 20;
+                constexpr int PROBE_REPS = 5;
                 void *h_pr = nullptr, *d_pr = nullptr;
                 if (cudaMallocHost(&h_pr, PROBE_B) == cudaSuccess && cudaMalloc(&d_pr, PROBE_B) == cudaSuccess) {
                     std::memset(h_pr, 0, PROBE_B);
                     cudaEvent_t pe0 = nullptr, pe1 = nullptr;
                     cudaEventCreate(&pe0);
                     cudaEventCreate(&pe1);
+                    // Warmup copy to wake PCIe link from L0s/L1 power saving
                     cudaMemcpyAsync(d_pr, h_pr, PROBE_B, cudaMemcpyHostToDevice, g.copy_stream);
-                    cudaEventRecord(pe0, g.copy_stream);
-                    cudaMemcpyAsync(d_pr, h_pr, PROBE_B, cudaMemcpyHostToDevice, g.copy_stream);
-                    cudaMemcpyAsync(d_pr, h_pr, PROBE_B, cudaMemcpyHostToDevice, g.copy_stream);
-                    cudaEventRecord(pe1, g.copy_stream);
-                    cudaEventSynchronize(pe1);
-                    float ms = 0.0f;
-                    cudaEventElapsedTime(&ms, pe0, pe1);
+                    (void)cudaStreamSynchronize(g.copy_stream);
+                    double best_gbps = 0.0;
+                    for (int rep = 0; rep < PROBE_REPS; ++rep) {
 #if defined(STRATA_USE_HIP)
-                    {
-                        // HIP events around async copies give 0 or absurd times on some Windows drivers: time the copies on the host clock instead
-                        // (warm copy first, then three timed 16 MiB copies, all synchronized).
-                        (void)cudaStreamSynchronize(g.copy_stream);
                         const auto t0 = std::chrono::steady_clock::now();
-                        for (int r = 0; r < 3; ++r) cudaMemcpyAsync(d_pr, h_pr, PROBE_B, cudaMemcpyHostToDevice, g.copy_stream);
+                        cudaMemcpyAsync(d_pr, h_pr, PROBE_B, cudaMemcpyHostToDevice, g.copy_stream);
                         (void)cudaStreamSynchronize(g.copy_stream);
-                        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-                        ms = (float)(s * 1e3 * (2.0 / 3.0));   // the formula below counts 2 copies
-                    }
+                        const double ms_rep = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+#else
+                        cudaEventRecord(pe0, g.copy_stream);
+                        cudaMemcpyAsync(d_pr, h_pr, PROBE_B, cudaMemcpyHostToDevice, g.copy_stream);
+                        cudaEventRecord(pe1, g.copy_stream);
+                        cudaEventSynchronize(pe1);
+                        float ms_f = 0.0f;
+                        cudaEventElapsedTime(&ms_f, pe0, pe1);
+                        const double ms_rep = (double)ms_f;
 #endif
-                    const double gbps = (ms > 1e-3f) ? ((2.0 * (double)PROBE_B) / ((double)ms * 1e6)) : 0.0;
+                        if (ms_rep > 1e-3) {
+                            const double cur = (double)PROBE_B / (ms_rep * 1e6);
+                            if (cur > best_gbps) best_gbps = cur;
+                        }
+                    }
+                    const double gbps = best_gbps;
                     cudaEventDestroy(pe0);
                     cudaEventDestroy(pe1);
-                    const int eff_cpu_thr = (opts.cpu_threads > 0) ? opts.cpu_threads : nc_auto_cpu_threads();
                     if (gbps >= 36.0) {
                         enable_cold_stage = true;
                         cold_min_t = 32;
@@ -3897,8 +3899,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                         enable_cold_stage = true;
                         cold_min_t = 512;
                     }
-                    std::fprintf(stderr, "[nc]   GPU %d PCIe H2D probe: %.1f GB/s (CPU=%d thr) -> cold-expert GPU prefill %s\n",
-                                 g.dev_id, gbps, eff_cpu_thr, enable_cold_stage ? "ON" : "OFF (CPU AVX2)");
+                    std::fprintf(stderr, "[nc]   GPU %d PCIe H2D probe: %.1f GB/s (best of %dx32 MiB, CPU=%d thr) -> cold-expert GPU prefill %s\n",
+                                 g.dev_id, gbps, PROBE_REPS, eff_cpu_thr, enable_cold_stage ? "ON" : "OFF (CPU AVX2)");
                 }
                 if (d_pr) cudaFree(d_pr);
                 if (h_pr) cudaFreeHost(h_pr);
@@ -4318,146 +4320,11 @@ bool NcEngine::save_prefix_checkpoint() {
             return true;
         }
     }
-    // Capacity: keep the newest two (follow-up turns), evict the one whose removal leaves the smallest
-    // gap between its position neighbours so the rest stay spread over the whole context (branched
-    // requests - background reviews, compression, retries - diverge anywhere, not only at the tail).
-    const int ck_auto = opts_.ckpt_stride > 0 ? opts_.max_ctx / opts_.ckpt_stride : 0;
-    const size_t cap = (size_t)(opts_.ckpt_max > 0 ? std::max(4, opts_.ckpt_max) : std::max(32, ck_auto));
-    static bool cap_told = false;
-    if (!cap_told) { cap_told = true; std::fprintf(stderr, "[nc] prefix checkpoints: up to %zu (stride %d, ctx %d)\n", cap, opts_.ckpt_stride, opts_.max_ctx); }
-    while (impl_->checkpoints.size() >= cap) {
-        auto& cps = impl_->checkpoints;
-        const size_t n = cps.size();
-        std::vector<size_t> order(n);
-        for (size_t i = 0; i < n; ++i) order[i] = i;
-        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return cps[a].pos < cps[b].pos; });
-        size_t victim = 0;
-        long long best_gap = -1;
-        for (size_t r = 0; r < n; ++r) {
-            const size_t i = order[r];
-            if (i + 2 >= n) continue; // newest two by insertion order are protected
-            const int lo = (r > 0) ? cps[order[r - 1]].pos : 0;
-            const int hi = (r + 1 < n) ? cps[order[r + 1]].pos : cps[i].pos;
-            const long long gap = (long long)hi - lo;
-            if (best_gap < 0 || gap < best_gap) { best_gap = gap; victim = i; }
-        }
-        cps.erase(cps.begin() + (std::ptrdiff_t)victim);
+    if (impl_->checkpoints.size() >= Impl::kMaxCheckpoints) {
+        impl_->checkpoints.erase(impl_->checkpoints.begin());
     }
     impl_->checkpoints.push_back(std::move(cp));
     return true;
-}
-
-// ---- Side-request KV stash -------------------------------------------------------------------------------------
-// One physical KV serves every request. A short unrelated request (different system prompt: title generation, aux
-// calls) diverges near position 0 and its writes invalidate every checkpoint of the long conversation, so the next
-// turn re-reads it all. stash_begin copies the rows such a request can overwrite (trunk DSA K/V/idx + MTP layer) and
-// the token trackers + checkpoints to host; stash_end copies them back so the checkpoints stay valid.
-bool NcEngine::stash_begin(int prompt_len, int max_new) {
-    std::string err;  // NC_CUDA_CHECK target; nothing is written before S.active, so a failure just skips the stash
-    auto& S = impl_->stash;
-    if (S.active || opts_.kv_stash <= 0 || opts_.elastic) return false;
-    int hi = 0;
-    for (const auto& c : impl_->checkpoints) hi = std::max(hi, std::max(c.pos, c.mtp_pos));
-    const int from = std::max(0, cur_pos_ - 8);   // reuse_prefix already ran; rows below are reused as they are
-    if (hi - from < 2048) return false;           // nothing worth protecting beyond the reuse point
-    const long long end_ll = (long long)prompt_len + std::max(0, max_new) + 16;
-    const int to = (int)std::min<long long>(std::min<long long>(end_ll, hi), (long long)from + opts_.kv_stash);
-    if (to <= from) return false;
-    if (prompt_len + 8 > to && to < hi) return false; // the prompt alone would overwrite rows past the stash
-
-    const size_t row_b = nc_kv_row_bytes(cfg_.head_dim, opts_.kv_type);
-    const size_t idx_b = (size_t)cfg_.dsa_head_dim * 2;
-    const size_t n = (size_t)(to - from);
-    for (auto& g : impl_->gpus) { cudaSetDevice(g.dev_id); cudaStreamSynchronize(g.stream); }
-    S.k.assign((size_t)cfg_.num_dsa_layers, {}); S.v.assign((size_t)cfg_.num_dsa_layers, {}); S.idx.assign((size_t)cfg_.num_dsa_layers, {});
-    for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
-        const auto& bw = impl_->blocks[(size_t)b];
-        if (bw.spec.mixer == MixerKind::GDP) continue;
-        auto& dc = impl_->dsa_caches[(size_t)bw.spec.dsa_idx];
-        if (!dc.k_cache) continue;
-        NC_CUDA_CHECK(cudaSetDevice(impl_->gpus[(size_t)bw.gpu_slot].dev_id));
-        auto& k = S.k[(size_t)bw.spec.dsa_idx]; auto& v = S.v[(size_t)bw.spec.dsa_idx]; auto& ix = S.idx[(size_t)bw.spec.dsa_idx];
-        k.resize(n * row_b); v.resize(n * row_b); ix.resize(n * idx_b);
-        NC_CUDA_CHECK(cudaMemcpy(k.data(), (const uint8_t*)dc.k_cache + (size_t)from * row_b, n * row_b, cudaMemcpyDeviceToHost));
-        NC_CUDA_CHECK(cudaMemcpy(v.data(), (const uint8_t*)dc.v_cache + (size_t)from * row_b, n * row_b, cudaMemcpyDeviceToHost));
-        NC_CUDA_CHECK(cudaMemcpy(ix.data(), (const uint8_t*)dc.idx_k_cache + (size_t)from * idx_b, n * idx_b, cudaMemcpyDeviceToHost));
-    }
-    if (impl_->mtp.loaded && impl_->mtp.cache.k_cache) {
-        NC_CUDA_CHECK(cudaSetDevice(impl_->gpus.back().dev_id));
-        S.mk.resize(n * row_b); S.mv.resize(n * row_b); S.midx.resize(n * idx_b);
-        NC_CUDA_CHECK(cudaMemcpy(S.mk.data(), (const uint8_t*)impl_->mtp.cache.k_cache + (size_t)from * row_b, n * row_b, cudaMemcpyDeviceToHost));
-        NC_CUDA_CHECK(cudaMemcpy(S.mv.data(), (const uint8_t*)impl_->mtp.cache.v_cache + (size_t)from * row_b, n * row_b, cudaMemcpyDeviceToHost));
-        NC_CUDA_CHECK(cudaMemcpy(S.midx.data(), (const uint8_t*)impl_->mtp.cache.idx_k_cache + (size_t)from * idx_b, n * idx_b, cudaMemcpyDeviceToHost));
-    }
-    S.kv_tokens = impl_->prefix_kv.kv_tokens;
-    S.mtp_kv_tokens = impl_->prefix_kv.mtp_kv_tokens;
-    S.checkpoints = impl_->checkpoints;   // copy: the side request may still use the one it resumed from
-    S.from = from; S.to = to; S.active = true;
-    std::fprintf(stderr, "[nc] kv-stash: side request (%d prompt tokens) - stashed KV rows %d..%d (%.1f MB) to keep %zu checkpoints up to %d\n",
-                 prompt_len, from, to, (double)(n * (row_b * 2 + idx_b) * (cfg_.num_dsa_layers + 1)) / 1048576.0,
-                 S.checkpoints.size(), hi);
-    return true;
-}
-
-bool NcEngine::stash_end() {
-    auto& S = impl_->stash;
-    if (!S.active) return false;
-    S.active = false;
-    int hi = 0;
-    for (const auto& c : S.checkpoints) hi = std::max(hi, std::max(c.pos, c.mtp_pos));
-    const int W = std::max(cur_pos_, impl_->mtp.loaded ? impl_->mtp.pos : 0) + 8;  // written rows (+ draft slack)
-    const bool ok = std::min(W, hi) <= S.to;
-    bool fail = false;
-    auto ck = [&](cudaError_t e) { if (e != cudaSuccess) fail = true; };
-    if (ok) {
-        const size_t row_b = nc_kv_row_bytes(cfg_.head_dim, opts_.kv_type);
-        const size_t idx_b = (size_t)cfg_.dsa_head_dim * 2;
-        const size_t n = (size_t)(S.to - S.from);
-        for (auto& g : impl_->gpus) { cudaSetDevice(g.dev_id); cudaStreamSynchronize(g.stream); }
-        for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
-            const auto& bw = impl_->blocks[(size_t)b];
-            if (bw.spec.mixer == MixerKind::GDP) continue;
-            auto& dc = impl_->dsa_caches[(size_t)bw.spec.dsa_idx];
-            const auto& k = S.k[(size_t)bw.spec.dsa_idx];
-            if (!dc.k_cache || k.size() != n * row_b) continue;
-            ck(cudaSetDevice(impl_->gpus[(size_t)bw.gpu_slot].dev_id));
-            ck(cudaMemcpy((uint8_t*)dc.k_cache + (size_t)S.from * row_b, k.data(), n * row_b, cudaMemcpyHostToDevice));
-            ck(cudaMemcpy((uint8_t*)dc.v_cache + (size_t)S.from * row_b, S.v[(size_t)bw.spec.dsa_idx].data(), n * row_b, cudaMemcpyHostToDevice));
-            ck(cudaMemcpy((uint8_t*)dc.idx_k_cache + (size_t)S.from * idx_b, S.idx[(size_t)bw.spec.dsa_idx].data(), n * idx_b, cudaMemcpyHostToDevice));
-        }
-        if (!S.mk.empty() && impl_->mtp.cache.k_cache) {
-            ck(cudaSetDevice(impl_->gpus.back().dev_id));
-            ck(cudaMemcpy((uint8_t*)impl_->mtp.cache.k_cache + (size_t)S.from * row_b, S.mk.data(), n * row_b, cudaMemcpyHostToDevice));
-            ck(cudaMemcpy((uint8_t*)impl_->mtp.cache.v_cache + (size_t)S.from * row_b, S.mv.data(), n * row_b, cudaMemcpyHostToDevice));
-            ck(cudaMemcpy((uint8_t*)impl_->mtp.cache.idx_k_cache + (size_t)S.from * idx_b, S.midx.data(), n * idx_b, cudaMemcpyHostToDevice));
-        }
-        if (fail) {
-            // A partial restore must never be trusted: forget every cached prefix and start clean.
-            impl_->prefix_kv.clear();
-            impl_->checkpoints.clear();
-            reset_state();
-            std::fprintf(stderr, "[nc] kv-stash: CUDA error while restoring - prefix cache cleared\n");
-            S.k.clear(); S.v.clear(); S.idx.clear();
-            std::vector<uint8_t>().swap(S.mk); std::vector<uint8_t>().swap(S.mv); std::vector<uint8_t>().swap(S.midx);
-            S.kv_tokens.clear(); S.mtp_kv_tokens.clear(); S.checkpoints.clear();
-            return false;
-        }
-        // Rows written past the stash (only beyond every checkpoint, else ok == false) no longer hold what the
-        // trackers say: mark them unknown.
-        for (int i = S.to; i < W && i < (int)S.kv_tokens.size(); ++i) S.kv_tokens[(size_t)i] = -1;
-        for (int i = S.to; i < W && i < (int)S.mtp_kv_tokens.size(); ++i) S.mtp_kv_tokens[(size_t)i] = -1;
-        impl_->prefix_kv.kv_tokens = std::move(S.kv_tokens);
-        impl_->prefix_kv.mtp_kv_tokens = std::move(S.mtp_kv_tokens);
-        reset_state();
-        impl_->checkpoints = std::move(S.checkpoints);
-        std::fprintf(stderr, "[nc] kv-stash: restored KV rows %d..%d, %zu checkpoints kept\n", S.from, S.to, impl_->checkpoints.size());
-    } else {
-        std::fprintf(stderr, "[nc] kv-stash: side request wrote past the stash (%d > %d) - checkpoints dropped\n", W, S.to);
-    }
-    S.k.clear(); S.v.clear(); S.idx.clear();
-    std::vector<uint8_t>().swap(S.mk); std::vector<uint8_t>().swap(S.mv); std::vector<uint8_t>().swap(S.midx);
-    S.kv_tokens.clear(); S.mtp_kv_tokens.clear(); S.checkpoints.clear();
-    return ok;
 }
 
 int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& err) {

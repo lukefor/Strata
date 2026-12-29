@@ -105,7 +105,6 @@ void print_usage() {
         "  strata-nemochonk --model DIR --port 8080 [--host 127.0.0.1] [options]\n\n"
         "Options:\n"
         "  --model PATH           HF safetensors directory OR GGUF file/directory (auto-detected, native Strata)\n"
-        "  --model-drive D:       Alternate model-file reads with the same path on drive D: (or STRATA_MODEL_DRIVE=D:)\n"
         "  --chat TEXT            User message formatted with Mistral v15 chat + reasoning template\n"
         "  --system TEXT          Optional system prompt for --chat\n"
         "  --reasoning EFFORT     low | high | max | none (default: low)\n"
@@ -148,9 +147,6 @@ void print_usage() {
         "  --image PATH           Image file to attach to --chat (requires --mmproj)\n"
         "  --lookup N             N-gram / suffix lookup min match (0 = off, 3 = recommended)\n"
         "  --lookup-max-t N       Max suffix lookup draft tokens 1..5 (default: 5)\n"
-        "  --ckpt-stride N        Prefix checkpoint every N prompt tokens during prefill, 0 = off (default: 8192; env STRATA_NC_CKPT_STRIDE)\n"
-        "  --ckpt-max N           Max saved prefix checkpoints, >= 4 (default: auto; env STRATA_NC_CKPT_MAX)\n"
-        "  --kv-stash N           Keep checkpoints across a short unrelated request: stash <= N KV rows, 0 = off (default: 32768; env STRATA_NC_KV_STASH)\n"
         "  --dump-taps DIR        Dump FP32 layer taps & top-32 logits for parity verification\n"
         "  --bench                Run official pp/tg benchmark sweep\n"
         "  --pp CSV               Prefill lengths for --bench (default: 512,2048)\n"
@@ -387,10 +383,6 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             int reused = 0;
             size_t effective_prompt_tokens = ids.size();
             double pp_ms = 0.0;
-            struct StashGuard {
-                NcEngine& e; bool on = false;
-                ~StashGuard() { if (on) e.stash_end(); }
-            } stash_guard{eng};
 
             if (!image_paths.empty()) {
                 if (!eng.has_mmproj()) {
@@ -568,7 +560,6 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     std::printf("RESUME %d\n", reused);
                     std::fflush(stdout);
                 }
-                stash_guard.on = eng.stash_begin((int)ids.size(), max_new);
 
                 const int delta = (int)ids.size() - reused;
                 const int split_pos = nc_prefix_split_pos(
@@ -587,13 +578,6 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     if (split_pos > reused + off && reused + off + chunk > split_pos) {
                         chunk = split_pos - (reused + off);
                     }
-                    const int ckpt_stride = eng.ckpt_stride();
-                    if (ckpt_stride > 0 && image_paths.empty()) {
-                        const int next_ck = ((reused + off) / ckpt_stride + 1) * ckpt_stride;
-                        if (next_ck < (int)ids.size() - 1 && reused + off + chunk > next_ck) {
-                            chunk = next_ck - (reused + off);
-                        }
-                    }
                     const bool is_last = (off + chunk == delta);
                     const bool want_logits = is_last && (max_new > 0) && (temp > 0.0f);
                     int* greedy_ptr = (is_last && max_new > 0) ? &next_id : nullptr;
@@ -606,9 +590,6 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     }
                     off += chunk;
                     if (split_pos > 0 && reused + off == split_pos && eng.cur_pos() >= 16) {
-                        eng.save_prefix_checkpoint();
-                    } else if (!is_last && image_paths.empty() && eng.ckpt_stride() > 0 &&
-                               (reused + off) % eng.ckpt_stride() == 0 && eng.cur_pos() >= 16) {
                         eng.save_prefix_checkpoint();
                     }
                     const double cur_pp_ms = std::chrono::duration<double, std::milli>(
@@ -769,10 +750,6 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 
 int main(int argc, char** argv) {
     NcEngineOpts opts;
-    // Environment defaults; an explicit CLI option below takes precedence.
-    if (const char* v = std::getenv("STRATA_NC_CKPT_STRIDE")) opts.ckpt_stride = std::max(0, std::atoi(v));
-    if (const char* v = std::getenv("STRATA_NC_CKPT_MAX")) opts.ckpt_max = std::max(4, std::atoi(v));
-    if (const char* v = std::getenv("STRATA_NC_KV_STASH")) opts.kv_stash = std::max(0, std::atoi(v));
     std::string chat_msg, system_msg, prompt_txt, ids_csv, image_path;
     std::string reasoning_effort = "low";
     std::string pp_csv = "512,2048";
@@ -805,7 +782,6 @@ int main(int argc, char** argv) {
         else if (a == "--host") http_cfg.host = nx();
         else if (a == "--served-model-name") http_cfg.served_model_name = nx();
         else if (a == "--model") opts.model_dir = nx();
-        else if (a == "--model-drive") ncx::set_model_drive(nx());
         else if (a == "--chat") chat_msg = nx();
         else if (a == "--system") system_msg = nx();
         else if (a == "--reasoning") reasoning_effort = nx();
@@ -857,9 +833,6 @@ int main(int argc, char** argv) {
         else if (a == "--image") image_path = nx();
         else if (a == "--lookup") opts.lookup_min_match = std::atoi(nx().c_str());
         else if (a == "--lookup-max-t") opts.lookup_max_t = std::atoi(nx().c_str());
-        else if (a == "--ckpt-stride") opts.ckpt_stride = std::max(0, std::atoi(nx().c_str()));
-        else if (a == "--ckpt-max") opts.ckpt_max = std::max(4, std::atoi(nx().c_str()));
-        else if (a == "--kv-stash") opts.kv_stash = std::max(0, std::atoi(nx().c_str()));
         else if (a == "--dump-taps") opts.dump_taps_dir = nx();
         else if (a == "--pp") pp_csv = nx();
         else if (a == "--tg") bench_tg = std::atoi(nx().c_str());
