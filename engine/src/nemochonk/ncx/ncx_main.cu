@@ -3674,7 +3674,7 @@ void Engine::setup_experts() {
             // Windows APU (Strix Halo, 890M): the GPU memory IS system RAM, a pinned tier next to the GPU's own share would starve the machine (it hung once).
             // Auto = no pinned tier there (the old behaviour); an explicit --ram-gib still wins.
             if (arch.integrated && !std::getenv("NCX_UMA_RAM_TIER")) ram_budget_gib = 0;
-            // Discrete Windows hosts: try up to 22 GiB on 64 GB+ hosts (the 8-step backoff below handles any WDDM pin ceiling safely),
+            // Discrete Windows hosts: try up to 22 GiB on 64 GB+ hosts (the backoff below handles any WDDM pin ceiling safely),
             // else cap at 14 GiB and let auto pageable overflow hold the rest.
             else {
                 const double win_pin_cap = avail_gib >= 36.0 ? 22.0 : 14.0;
@@ -3705,7 +3705,9 @@ void Engine::setup_experts() {
             std::vector<int> pinned;
             std::vector<int64_t> offsets;
             uint64_t off = 0;
-            for (int attempt = 0; attempt < 8 && budget >= (1ull << 30); ++attempt) {
+            // Keep the 99% backoff going until the remaining budget is below 1 GiB;
+            // the old eight-attempt cap stopped with smaller usable tiers untried.
+            while (budget >= (1ull << 30)) {
                 offsets.assign(total_experts, -1);
                 pinned.clear();
                 off = 0;
