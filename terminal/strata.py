@@ -19,7 +19,7 @@ SERVER_PACKAGES = ("jinja2", "yaml", "regex", "psutil", "requests", "numpy", "PI
 def _preflight(argv):
     """A missing package is a typed, actionable error, never an install: starting does not run pip."""
     command = next((a for a in argv if not a.startswith("-")), "")
-    if command not in ("serve", "bench"):
+    if command not in ("serve", "serve-args", "bench"):
         return 0
     missing = [m for m in SERVER_PACKAGES if importlib.util.find_spec(m) is None]
     if not missing:

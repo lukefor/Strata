@@ -21,6 +21,12 @@ in the `"args"` list of `strata-<model>.json` (source setup writes it) or on the
 `START-HERE.bat`, `SETUP.bat`, `./setup.sh` and `run-<model>` exist only in a [source checkout](SOURCE_INSTALL.md). An
 installed app has none of them.
 
+For a command-line launch instead of a JSON edit, `strata serve --profile CONFIG.json --command-line` prints a pasteable
+`strata serve-args` command. `strata serve-args --exe ENGINE.exe [server options] -- [model arguments]` runs the same
+foreground server from an in-memory configuration; it does not read or write a JSON launch file. Server options stay before
+`--`, and model arguments stay after it. The existing JSON `serve` command is still the default. See
+[TERMINAL.md](TERMINAL.md) for the two forms and shell quoting.
+
 ## Quick start
 
 1. Install and start a model: [INSTALL.md](INSTALL.md) (app or Terminal) or [SOURCE_INSTALL.md](SOURCE_INSTALL.md).

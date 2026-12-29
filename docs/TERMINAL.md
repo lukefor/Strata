@@ -82,6 +82,16 @@ strata serve --profile four-gpu --ready-file /absolute/path/strata-ready.json
 
 `strata serve` is the foreground form: Ctrl+C, a closing terminal, `kill` and a killed parent all end the server and its engine. `strata runtime start` is the background form: a service that keeps serving after the terminal closes and until `strata runtime stop` (`strata runtime cleanup` ends what a lost owner left behind). See [CLOSING.md](CLOSING.md) for every way of ending and what each one does on each OS.
 
+A run config can also be turned into a command line without editing its JSON. Print the effective launch, then paste that command:
+
+```sh
+strata serve --profile path/to/strata-model.json --command-line
+strata serve --profile path/to/strata-model.json --command-line --output json
+strata serve-args --exe /absolute/path/strata.exe --tokenizer /absolute/path/tokenizer --host 127.0.0.1 --port 8095 -- --model /absolute/path/model.gguf --ctx-size 32768
+```
+
+`--command-line` and `--print-args` are aliases. The ordinary `strata serve --profile ...` JSON launch remains the default; `serve-args` is opt-in and reads or writes no launch file. Strata server options go before `--`; everything after `--` is passed to the model executable as its own arguments. Quote paths or values containing spaces for your shell. Strata adds the engine's `--serve` flag itself, and does not add a second one if the supplied arguments already contain it. See [DETAILS.md](DETAILS.md) for the engine and server flags.
+
 For a saved profile, an owner-only local host can keep the server running and provide repeatable rerun commands:
 
 ```sh

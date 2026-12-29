@@ -59,33 +59,64 @@ class _StrataParser(argparse.ArgumentParser):
         return lines
 
 
+def _server_options(p: argparse.ArgumentParser, *, direct: bool = False) -> None:
+    """The options shared by JSON serving and direct engine serving.
+
+    Everything after the direct command's ``--`` belongs to the model executable, not to Strata's server.  The
+    parser keeps that remainder separate; unknown server options before it are forwarded to server.py below.
+    """
+    if direct:
+        p.add_argument("--engine", choices=("strata",), default="strata", help=argparse.SUPPRESS)
+        p.add_argument("--exe", required=True, metavar="ENGINE.exe",
+                       help="model engine executable; its arguments follow -- unchanged")
+        p.add_argument("--cwd", help="working directory for a relative engine executable or model path")
+        p.add_argument("--model-name", help="model name reported by the server")
+        p.add_argument("--log", help="engine log file")
+        p.add_argument("--lib-dir", action="append", dest="lib_dirs", metavar="DIR",
+                       help="engine library directory; repeat for more than one")
+        p.add_argument("--env", action="append", metavar="KEY=VALUE",
+                       help="engine environment entry; repeat for more than one")
+        p.add_argument("--arch", help="model architecture hint")
+        p.add_argument("--backend", choices=BACKENDS, help="engine backend hint")
+        p.add_argument("--tokenizer", help="pack tokenizer directory")
+    else:
+        p.add_argument("--profile", "--config", dest="config", required=True, metavar="CONFIG.json")
+        p.add_argument("--engine", choices=("strata", "mock"), default="strata",
+                       help="strata: the engine in the run config (default); mock: a scripted engine for client tests, "
+                            "no GPU and no model")
+        p.add_argument("--command-line", "--print-args", dest="command_line", action="store_true",
+                       help="print a serve-args command for the effective launch instead of starting it")
+    p.add_argument("--host")
+    p.add_argument("--port", type=int)
+    p.add_argument("--parallel", type=int, help="requested concurrent engine slots")
+    p.add_argument("--batch-groups", help="requested pipeline groups (auto or positive integer)")
+    p.add_argument("--max-queue", type=int, help="maximum pending inference calls beyond effective slots")
+    p.add_argument("--queue-timeout", type=float, help="seconds to wait for the first engine turn (0.1..600)")
+    p.add_argument("--batch-telemetry", action=argparse.BooleanOptionalAction, default=None,
+                   help="sample actual engine decode-window rows for the monitor (opt-in)")
+    p.add_argument("--offline", action="store_true", help="disable remote image fetches and MCP/tool subprocesses")
+    p.add_argument("--ready-file", help="absolute path for a new instance record (use a private directory)")
+    p.add_argument("--shutdown-timeout", type=float, default=30,
+                   help="seconds to drain owned inference calls on stop (0..300)")
+    p.add_argument("--plan", action="store_true", help="validate and print the effective launch without starting")
+    p.add_argument("--output", choices=("human", "json", "jsonl"), default="human",
+                   help="human output, JSON plan, or JSONL foreground lifecycle")
+    p.add_argument("--json", action="store_true", help="alias for --plan --output json")
+    p.add_argument("--quiet", action="store_true", help="suppress human informational output")
+
+
 def parser() -> argparse.ArgumentParser:
     ap = _StrataParser(prog="strata", description="Strata serving and terminal clients")
     ap.add_argument("--version", action=_VersionAction, nargs=0,
                     help="print the version and the interpreter this terminal runs on")
     sp = ap.add_subparsers(dest="command", required=True)
     serve = sp.add_parser("serve", help="start the existing Strata inference server in the foreground")
-    serve.add_argument("--profile", "--config", dest="config", required=True, metavar="CONFIG.json")
-    serve.add_argument("--engine", choices=("strata", "mock"), default="strata",
-                       help="strata: the engine in the run config (default); mock: a scripted engine for client tests, "
-                            "no GPU and no model")
-    serve.add_argument("--host")
-    serve.add_argument("--port", type=int)
-    serve.add_argument("--parallel", type=int, help="requested concurrent engine slots")
-    serve.add_argument("--batch-groups", help="requested pipeline groups (auto or positive integer)")
-    serve.add_argument("--max-queue", type=int, help="maximum pending inference calls beyond effective slots")
-    serve.add_argument("--queue-timeout", type=float, help="seconds to wait for the first engine turn (0.1..600)")
-    serve.add_argument("--batch-telemetry", action=argparse.BooleanOptionalAction, default=None,
-                       help="sample actual engine decode-window rows for the monitor (opt-in)")
-    serve.add_argument("--offline", action="store_true", help="disable remote image fetches and MCP/tool subprocesses")
-    serve.add_argument("--ready-file", help="absolute path for a new instance record (use a private directory)")
-    serve.add_argument("--shutdown-timeout", type=float, default=30,
-                       help="seconds to drain owned inference calls on stop (0..300)")
-    serve.add_argument("--plan", action="store_true", help="validate and print the effective launch without starting")
-    serve.add_argument("--output", choices=("human", "json", "jsonl"), default="human",
-                       help="human output, JSON plan, or JSONL foreground lifecycle")
-    serve.add_argument("--json", action="store_true", help="alias for --plan --output json")
-    serve.add_argument("--quiet", action="store_true", help="suppress human informational output")
+    _server_options(serve)
+    serve_args = sp.add_parser("serve-args", help="serve a model executable with arguments on the command line",
+                               description="Strata server options, then --, then the model engine arguments. "
+                                           "Everything after -- goes to the engine after its --serve flag.")
+    serve_args.allow_abbrev = False
+    _server_options(serve_args, direct=True)
 
     profile = sp.add_parser("profile", help="edit saved serving overrides outside setup's run config")
     profile_sp = profile.add_subparsers(dest="profile_command", required=True)
@@ -876,6 +907,72 @@ def _redact_argv(args: list[str]) -> list[str]:
     return out
 
 
+def _direct_config(a: argparse.Namespace) -> dict:
+    """The in-memory config of `serve-args`: no JSON file is read or written."""
+    if not getattr(a, "exe", None):
+        raise ProfileError("--exe needs a model engine path")
+    cfg = {"exe": str(a.exe), "args": [str(x) for x in (getattr(a, "engine_args", []) or [])],
+           "direct_args": True}
+    cwd = getattr(a, "cwd", None)
+    if cwd is not None:
+        cfg["cwd"] = cwd
+    for key, attr in (("model_name", "model_name"), ("log", "log"), ("arch", "arch"), ("backend", "backend")):
+        value = getattr(a, attr, None)
+        if value is not None:
+            cfg[key] = value
+    tokenizer = getattr(a, "tokenizer", None)
+    if tokenizer is not None:
+        cfg["tokenizer"] = tokenizer
+    libraries = getattr(a, "lib_dirs", None)
+    if libraries:
+        cfg["lib_dirs"] = [str(x) for x in libraries]
+    entries = getattr(a, "env", None)
+    if entries:
+        env = {}
+        for entry in entries:
+            key, sep, value = str(entry).partition("=")
+            if not sep or not key:
+                raise ProfileError("--env needs KEY=VALUE")
+            env[key] = value
+        cfg["env"] = env
+    return cfg
+
+
+def _direct_options(cfg: dict) -> list[str]:
+    """Server.py options that describe an in-memory direct launch."""
+    out = ["--exe", str(cfg["exe"])]
+    for key, flag in (("cwd", "--cwd"), ("tokenizer", "--tokenizer"), ("model_name", "--model-name"),
+                      ("log", "--log"), ("arch", "--arch"), ("backend", "--backend")):
+        value = cfg.get(key)
+        if value is not None:
+            out += [flag, str(value)]
+    libraries = cfg.get("lib_dirs") or []
+    if isinstance(libraries, (str, os.PathLike)):
+        libraries = [libraries]
+    for directory in libraries:
+        out += ["--lib-dir", str(directory)]
+    for key, value in (cfg.get("env") or {}).items():
+        out += ["--env", f"{key}={value}"]
+    return out
+
+
+def _quote_command(argv: list[str]) -> str:
+    """A pasteable command: POSIX shell quoting, or cmd's list2cmdline quoting on Windows."""
+    argv = [str(x) for x in argv]
+    if os.name == "nt":
+        return subprocess.list2cmdline(argv)
+    import shlex
+    return " ".join(shlex.quote(x) for x in argv)
+
+
+def _direct_command_argv(cfg: dict, server_args: list[str], engine_argv: list[str]) -> list[str]:
+    """Turn the normal serve's server options into the direct command's options."""
+    rest = list(server_args)
+    while rest and rest[0] in ("--engine", "--config"):
+        rest = rest[2:]                 # option and its value; the remaining server options stay unchanged
+    return ["strata", "serve-args", *_direct_options(cfg), *rest, "--", *map(str, engine_argv)]
+
+
 def _effective(cfg: dict, saved: dict | None, cli: argparse.Namespace | None = None) -> tuple[dict, dict]:
     overrides = saved["overrides"] if saved else {}
     values = {}
@@ -932,10 +1029,22 @@ def _move_saved_q4lite(path: Path, cfg: dict, notes) -> dict:
     return qwen4_kind.move_before_start(path, cfg, say=say)
 
 
-def _launch_plan(ref: str, cli: argparse.Namespace | None = None) -> tuple[dict, list[str]]:
-    path, saved, revision, cfg = _source(ref)
+def _format_seconds(value) -> str:
+    """Keep fractional seconds, but do not print an explicit whole value as 30.0."""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
+def _launch_plan(ref: str | None, cli: argparse.Namespace | None = None) -> tuple[dict, list[str]]:
+    direct = cli is not None and getattr(cli, "command", None) == "serve-args"
+    if direct:
+        path, saved, revision = None, None, None
+        cfg = _direct_config(cli)
+    else:
+        path, saved, revision, cfg = _source(ref)
     moved_notes = io.StringIO()
-    if _move_saved_q4lite(path, cfg, moved_notes) is not cfg:
+    if not direct and _move_saved_q4lite(path, cfg, moved_notes) is not cfg:
         path, saved, revision, cfg = _source(ref)                # the moved config, as written (its own validation again)
     values, origins = _effective(cfg, saved, cli)
     host = values["host"]
@@ -947,14 +1056,20 @@ def _launch_plan(ref: str, cli: argparse.Namespace | None = None) -> tuple[dict,
         except ValueError:
             raise ProfileError("the inference API key is invalid", 5) from None
     # A key is recommended on a network, never required: the server warns once at start (owner decision 2026-10-20).
-    server_args = ["--engine", getattr(cli, "engine", "strata"), "--config", str(path), "--host", str(host),
-                   "--port", str(values["port"])]
+    if direct:
+        server_args = ["--engine", "strata", *_direct_options(cfg)]
+        server_args += list(getattr(cli, "server_extras", []) or [])
+        server_args += ["--host", str(host), "--port", str(values["port"])]
+    else:
+        server_args = ["--engine", getattr(cli, "engine", "strata"), "--config", str(path), "--host", str(host),
+                       "--port", str(values["port"])]
     if cli is not None:
-        server_args += ["--shutdown-timeout", str(cli.shutdown_timeout)]
+        server_args += ["--shutdown-timeout", _format_seconds(cli.shutdown_timeout)]
     for key, flag in (("parallel", "--parallel"), ("batch_groups", "--batch-groups"),
                       ("max_queue", "--max-queue"), ("queue_timeout", "--queue-timeout")):
         if values[key] is not None and origins[key] != "run_config":
-            server_args += [flag, str(values[key])]
+            value = _format_seconds(values[key]) if key == "queue_timeout" else str(values[key])
+            server_args += [flag, value]
     if values["offline"]:
         server_args.append("--offline")
     if origins["batch_telemetry"] not in ("run_config", "default"):
@@ -964,6 +1079,8 @@ def _launch_plan(ref: str, cli: argparse.Namespace | None = None) -> tuple[dict,
         from serve.ready import preflight as ready_preflight
         ready_path = str(ready_preflight(cli.ready_file))
         server_args += ["--ready-file", ready_path]
+    if direct:
+        server_args += ["--", *map(str, cfg["args"])]       # the model argv belongs after the server's options
     effective_cfg = {**cfg, "args": list(cfg["args"])}
     if values["parallel"] is not None:
         effective_cfg["parallel"] = values["parallel"]
@@ -972,13 +1089,15 @@ def _launch_plan(ref: str, cli: argparse.Namespace | None = None) -> tuple[dict,
     from serve.server import engine_args
     notes = io.StringIO()
     with contextlib.redirect_stdout(notes):
-        engine_argv = engine_args(effective_cfg)
+        raw_engine_argv = engine_args(effective_cfg)
     plan = {"profile": saved["id"] if saved else None, "profile_revision": revision,
-            "source_config": str(path), "model_name": cfg.get("model_name"),
+            "source_config": str(path) if path is not None else None, "model_name": cfg.get("model_name"),
             "effective": values, "origin": origins, "server_argv": server_args,
             "ready_file": ready_path,
-            "engine_exe": cfg["exe"], "engine_argv": _redact_argv(engine_argv),
+            "engine_exe": cfg["exe"], "engine_argv": _redact_argv(raw_engine_argv),
             "notes": [line for line in (moved_notes.getvalue() + notes.getvalue()).splitlines() if line]}
+    if getattr(cli, "command_line", False):
+        plan["command_line"] = _quote_command(_direct_command_argv(effective_cfg, server_args, raw_engine_argv))
     return plan, server_args
 
 
@@ -1069,10 +1188,11 @@ def _serve_foreground(server_main, args: list[str], plan: dict, *, output: str, 
 
 
 def _serve(a: argparse.Namespace) -> int:
-    if a.output == "json" and not a.plan:
+    command_line = bool(getattr(a, "command_line", False))
+    if a.output == "json" and not (a.plan or command_line):
         return _serve_error(a, "--output json requires --plan; use --output jsonl for foreground events")
-    if a.output == "jsonl" and a.plan:
-        return _serve_error(a, "--plan uses --output human or json; jsonl is for foreground events")
+    if a.output == "jsonl" and (a.plan or command_line):
+        return _serve_error(a, "--plan / --command-line uses --output human or json; jsonl is for foreground events")
     if a.port is not None and not 0 <= a.port <= 65535:
         return _serve_error(a, "--port must be in 0..65535")
     if a.parallel is not None and not 1 <= a.parallel <= 1024:
@@ -1088,24 +1208,32 @@ def _serve(a: argparse.Namespace) -> int:
         if a.batch_groups is not None:
             profiles.validate_overrides({"batch_groups": a.batch_groups if a.batch_groups == "auto"
                                           else int(a.batch_groups) if a.batch_groups.isdecimal() else a.batch_groups})
-        plan, args = _launch_plan(a.config, a)
+        plan, args = _launch_plan(getattr(a, "config", None), a)
     except ValueError as exc:
         if a.output == "jsonl":
             return _serve_error(a, str(exc), getattr(exc, "exit_code", 2))
         raise
+    if command_line:
+        if getattr(a, "engine", "strata") != "strata":
+            return _serve_error(a, "--command-line needs --engine strata", 2)
+        if a.output == "json":
+            return _success({"command": plan["command_line"]}, machine=True)
+        print(plan["command_line"])
+        return 0
     if a.plan:
         return _success({"plan": plan}, machine=a.output == "json")
     # (#7418) `serve` starts the server in this process, not through the runtime start that points a run config's paths at the current Control / engine folder
     # after an update removed the old one: llama-swap and every other `strata serve --profile` start failed with FileNotFoundError until one `strata launch`.
-    from strata_control import cfg_paths
-    notes, problems = cfg_paths.repair([plan["source_config"], *cfg_paths.saved_configs()])
-    if notes and not a.quiet:
-        for note in notes:
-            print(note, file=sys.stderr if a.output == "jsonl" else sys.stdout, flush=True)
-    own = Path(plan["source_config"]).name + ":"
-    for problem in problems:
-        if problem.startswith(own):
-            return _serve_error(a, problem, 6)
+    if a.command != "serve-args":
+        from strata_control import cfg_paths
+        notes, problems = cfg_paths.repair([plan["source_config"], *cfg_paths.saved_configs()])
+        if notes and not a.quiet:
+            for note in notes:
+                print(note, file=sys.stderr if a.output == "jsonl" else sys.stdout, flush=True)
+        own = Path(plan["source_config"]).name + ":"
+        for problem in problems:
+            if problem.startswith(own):
+                return _serve_error(a, problem, 6)
     from serve.server import main as server_main
     if os.name not in ("posix", "nt"):
         return _serve_foreground(server_main, args, plan, output=a.output, quiet=a.quiet)
@@ -2336,7 +2464,7 @@ def _repair_access(a: argparse.Namespace) -> int:
 
 def _run(a: argparse.Namespace) -> int:
     try:
-        if a.command == "serve":
+        if a.command in ("serve", "serve-args"):
             return _serve(a)
         if a.command == "install":
             return _install(a)
@@ -2401,7 +2529,7 @@ def _run(a: argparse.Namespace) -> int:
         retried = _access_retry(a, e)
         if retried is not None:
             return retried
-        if a.command == "serve" and a.output == "jsonl":
+        if a.command in ("serve", "serve-args") and a.output == "jsonl":
             return _serve_error(a, str(e), getattr(e, "exit_code", 2))
         return _error(str(e), getattr(e, "exit_code", 2),
                       bool(getattr(a, "json", False) or getattr(a, "output", None) in ("json", "jsonl")))
@@ -2411,17 +2539,17 @@ def _run(a: argparse.Namespace) -> int:
         retried = _access_retry(a, e)
         if retried is not None:
             return retried
-        if a.command == "serve" and a.output == "jsonl":
+        if a.command in ("serve", "serve-args") and a.output == "jsonl":
             return _serve_error(a, _file_words(e), 6)
         return _error(_file_words(e), 6,
                       bool(getattr(a, "output", None) in ("json", "jsonl")))
     except ClientError as e:
-        if a.command == "serve" and a.output == "jsonl":
+        if a.command in ("serve", "serve-args") and a.output == "jsonl":
             return _serve_error(a, str(e), e.exit_code)
         return _error(str(e), e.exit_code,
                       bool(getattr(a, "json", False) or getattr(a, "output", None) in ("json", "jsonl")))
     except KeyboardInterrupt:
-        if a.command == "serve" and a.output == "jsonl":
+        if a.command in ("serve", "serve-args") and a.output == "jsonl":
             return _serve_error(a, "interrupted; operation completion may be unknown", 130)
         return _error("interrupted; operation completion may be unknown", 130,
                       bool(getattr(a, "json", False) or getattr(a, "output", None) in ("json", "jsonl")))
@@ -2476,8 +2604,17 @@ def main(argv: list[str] | None = None) -> int:
         pass
     ap = parser()
     raw = list(sys.argv[1:] if argv is None else argv)
-    a, extras = ap.parse_known_args(_install_argv(raw))
+    parse_raw, direct = raw, []
+    if raw and raw[0] == "serve-args" and "--" in raw[1:]:
+        marker = raw[1:].index("--") + 1
+        parse_raw, direct = ["serve-args", *raw[1:marker]], raw[marker + 1:]
+    a, extras = ap.parse_known_args(_install_argv(parse_raw))
     a.raw_argv = raw
+    if getattr(a, "command", None) == "serve-args":
+        # server.py options unknown to the strata parser stay before the -- separator and are forwarded there.
+        a.server_extras = extras
+        a.engine_args = direct
+        extras = []
     if extras:
         if getattr(a, "command", None) in ("launch", "connect"):
             from strata_cli.launch import cmd as launch_cmd
@@ -2491,7 +2628,7 @@ def main(argv: list[str] | None = None) -> int:
     if not getattr(a, "quiet", False) or getattr(a, "output", "human") in ("json", "jsonl"):
         return _run(a)
     if a.command in ("status", "monitor", "logs", "connection", "config") or \
-            (a.command == "serve" and not a.plan):
+            (a.command in ("serve", "serve-args") and not a.plan):
         return _run(a)
     captured = _QuietCapture()
     with contextlib.redirect_stdout(captured):

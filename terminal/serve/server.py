@@ -1111,7 +1111,10 @@ class StrataEngine:
         oomd_pacer.make_room(args)                       # Linux desktop: the file cache an earlier start left is dropped first, so the engine's RAM is free (serve/oomd_pacer.py)
         spawned_at = time.monotonic()
         try:
-            self.proc = popen("the Strata engine", [exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
+            # The wrapper owns the serving protocol flag. Some saved configs and direct command lines already contain
+            # it; remove only that duplicate from the child argv, while self.spawn keeps the raw list for retries.
+            child_args = [str(a) for a in args if str(a) != "--serve"]
+            self.proc = popen("the Strata engine", [exe, "--serve", *child_args], cwd=cwd, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=self.log, text=True, encoding="utf-8", errors="replace",
                               bufsize=1, env=env, **pin)    # (#5044: a byte that is not UTF-8 killed the reader thread)
         except OSError:                                  # nothing started: the narrator stops, the log handle goes back
@@ -4737,6 +4740,9 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     layer_split_value). `exe` is the engine program that will start: the drafter's flags follow what that program takes
     (strata_control/drafting.py engine_form). `announce=False` builds the arguments without the "[strata] drafting" lines
     and without leaving a note for the next engine start (the retry arguments of mtp_retry_args)."""
+    if cfg.get("direct_args"):
+        # serve-args / --exe: the command line after -- is authoritative, not a JSON args array to derive from.
+        return [str(a) for a in (cfg.get("args") or [])]
     if qwen4_kind.needs_move_before_start(cfg):        # 0.2.34: a config that still names strata-q4-lite is moved before the start (main below); it never starts that program (a split leg neither)
         raise SystemExit("[strata] " + qwen4_kind.MOVE_FAILED_LINE.format(note="Run strata models move-to-main for it, then start it again."))
     if qwen4_kind.is_qwen4(cfg) and not cfg.get(qwen4_kind.SPLIT_MARK):    # Qwen4-35B-A3B runs on the Strata engine program: the generic start, then its sidecar / Loop / picture flags (serve/qwen4_kind.py)
@@ -11373,10 +11379,12 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
     normal layer-split config under "split_fallback": if that engine refuses or fails to come up, say so in one plain line and start the
     normal one instead, so a start never fails because of the option. Any other config starts exactly as before."""
     fb = cfg.get("split_fallback")
-    extra = [*(effort_end or []), *loop_think_id_args(cfg, exe, tok)]
+    direct = bool(cfg.get("direct_args"))
+    extra = [] if direct else [*(effort_end or []), *loop_think_id_args(cfg, exe, tok)]
     try:
         return StrataEngine(exe, engine_args(cfg, exe) + extra, cwd=cfg.get("cwd"), log=cfg.get("log"), env=env, lazy=lazy,
-                            retry_args=mtp_retry_args(cfg, exe, extra or None), retry_vram_args=nodraft_retry_args(cfg, exe, extra or None),
+                            retry_args=None if direct else mtp_retry_args(cfg, exe, extra or None),
+                            retry_vram_args=None if direct else nodraft_retry_args(cfg, exe, extra or None),
                             inkling=inkling_kind.is_inkling(cfg), muse=muse_kind.is_muse(cfg))
     except Exception as e:
         if not isinstance(fb, dict) or not fb.get("exe"):
@@ -11886,6 +11894,16 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
 
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--engine", choices=["mock", "strata"], default="mock")
+    ap.add_argument("--exe", help="direct engine executable; arguments after -- go to it after --serve")
+    ap.add_argument("--cwd", help="working directory for a relative direct engine or model path")
+    ap.add_argument("--model-name", help="model name reported by a direct server")
+    ap.add_argument("--log", help="engine log file for a direct launch")
+    ap.add_argument("--lib-dir", action="append", dest="lib_dirs", metavar="DIR",
+                    help="engine library directory for a direct launch; repeat for more than one")
+    ap.add_argument("--env", action="append", metavar="KEY=VALUE",
+                    help="engine environment entry for a direct launch; repeat for more than one")
+    ap.add_argument("--arch", help="model architecture hint for a direct launch")
+    ap.add_argument("--backend", help="engine backend hint for a direct launch")
     ap.add_argument("--config", help="strata engine config (JSON: exe, args, cwd, tokenizer, model_name), "
                                      "written by setup.py")
     ap.add_argument("--host", default=None,
@@ -11920,7 +11938,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                     help="do not fetch remote image URLs or start MCP/tool subprocesses")
     ap.add_argument("--gpu", help="the GPU to run on, as nvidia-smi numbers them, or several for a layer split "
                                   "(\"0,2\"; also \"gpu\" in the config)")
-    ap.add_argument("--tokenizer", default=str(ROOT / "pack/full/tokenizer"),
+    ap.add_argument("--tokenizer", default=None,
                     help="pack tokenizer directory (falls back to a byte tokenizer if absent)")
     ap.add_argument("--open", action="store_true", help="open the local page in the browser once the model is ready")
     ap.add_argument("--fit-max-tokens", action="store_true",
@@ -11977,7 +11995,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                          "stock single-pass (loop_passes=1) unless the request explicitly sets loop_passes "
                          "(also \"loop_direct_t1\": true in the config)")
     launch_args = list(sys.argv[1:] if argv is None else argv)
-    a = ap.parse_args(launch_args)
+    server_launch_args = list(launch_args)
+    direct_args: list[str] = []
+    if "--" in server_launch_args:
+        marker = server_launch_args.index("--")
+        direct_args = server_launch_args[marker + 1:]
+        server_launch_args = server_launch_args[:marker]
+    a = ap.parse_args(server_launch_args)
     if a.engine == "strata" and (_rt := rttime_limit_note()):   # #3238: say it before the first unexplained -9
         print("[strata] WARNING: " + _rt, flush=True)
     global OPENS_BROWSER
@@ -12004,24 +12028,53 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             ap.error(str(exc))
     if a.shutdown_timeout is not None and not 0 <= a.shutdown_timeout <= 300:
         ap.error("--shutdown-timeout must be in 0..300 seconds")
-    config_bytes = Path(a.config).read_bytes() if a.config else b""
-    cfg = parse_config_text(config_bytes.decode("utf-8-sig"), a.config) if a.config else {}   # Notepad adds a BOM
-    if cfg:
-        try:
-            from strata_control import control_paths
-            cfg = control_paths.repoint(cfg)
-        except ImportError:
-            pass
-    if a.config and qwen4_kind.needs_move_before_start(cfg):        # 0.2.34: a Qwen4 tier saved for strata-q4-lite (no package holds it) is moved to the main engine here, once, and started from the rewritten config
-        qwen4_kind.move_before_start(a.config, cfg)
-        config_bytes = Path(a.config).read_bytes()
-        cfg = parse_config_text(config_bytes.decode("utf-8-sig"), a.config)
-    if a.config and str(cfg.get("backend") or "").lower() == "hip" and "gpu" not in cfg:    # 0.2.34: an AMD config that lost its card: the engine package says which card can run it (serve/hip_card_repair.py)
-        from serve import hip_card_repair
-        if hip_card_repair.repair_at_start(a.config, cfg):
+    direct = a.exe is not None or bool(direct_args)
+    config_bytes = b""
+    if direct:
+        if a.config:
+            ap.error("use either --config or --exe, not both")
+        if a.engine != "strata":
+            ap.error("a direct engine launch needs --engine strata")
+        if not a.exe:
+            ap.error("--exe is required when engine arguments follow --")
+        cfg = {"exe": str(a.exe), "args": [str(x) for x in direct_args], "direct_args": True}
+        if a.cwd is not None:
+            cfg["cwd"] = a.cwd
+        for key, attr in (("model_name", "model_name"), ("log", "log"), ("arch", "arch"), ("backend", "backend")):
+            value = getattr(a, attr, None)
+            if value is not None:
+                cfg[key] = value
+        if a.tokenizer is not None:
+            cfg["tokenizer"] = a.tokenizer
+        if a.lib_dirs:
+            cfg["lib_dirs"] = [str(x) for x in a.lib_dirs]
+        if a.env:
+            env = {}
+            for entry in a.env:
+                key, sep, value = str(entry).partition("=")
+                if not sep or not key:
+                    ap.error("--env needs KEY=VALUE")
+                env[key] = value
+            cfg["env"] = env
+    else:
+        config_bytes = Path(a.config).read_bytes() if a.config else b""
+        cfg = parse_config_text(config_bytes.decode("utf-8-sig"), a.config) if a.config else {}   # Notepad adds a BOM
+        if cfg:
+            try:
+                from strata_control import control_paths
+                cfg = control_paths.repoint(cfg)
+            except ImportError:
+                pass
+        if a.config and qwen4_kind.needs_move_before_start(cfg):        # 0.2.34: a Qwen4 tier saved for strata-q4-lite (no package holds it) is moved to the main engine here, once, and started from the rewritten config
+            qwen4_kind.move_before_start(a.config, cfg)
             config_bytes = Path(a.config).read_bytes()
             cfg = parse_config_text(config_bytes.decode("utf-8-sig"), a.config)
-    split_joined_args(cfg)
+        if a.config and str(cfg.get("backend") or "").lower() == "hip" and "gpu" not in cfg:    # 0.2.34: an AMD config that lost its card: the engine package says which card can run it (serve/hip_card_repair.py)
+            from serve import hip_card_repair
+            if hip_card_repair.repair_at_start(a.config, cfg):
+                config_bytes = Path(a.config).read_bytes()
+                cfg = parse_config_text(config_bytes.decode("utf-8-sig"), a.config)
+        split_joined_args(cfg)
     if a.config and a.engine == "strata" and not hy4_kind.is_hy4(cfg) and not inkling_kind.is_inkling(cfg) and not ling32_kind.is_ling32(cfg) and not nemochonk_kind.is_nemochonk(cfg) and not muse_kind.is_muse(cfg) and not dsv41_kind.is_dsv41(cfg):     # (custom shape engines have no Flash-Next tuning knobs)
         cfg = apply_saved_tuning(cfg)
     attestation_key = os.environ.pop("STRATA_OWNER_ATTEST_KEY", None)
@@ -12073,7 +12126,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if a.gpu is not None:
         cfg["gpu"] = int(a.gpu) if a.gpu.strip().isdigit() else a.gpu
     a.host = a.host or cfg.get("host") or "127.0.0.1"   # issue #26: the run scripts pass no --host, the config can
-    supplied_args = argv if argv is not None else sys.argv[1:]
+    supplied_args = server_launch_args                 # only Strata's options, never model arguments after --
     if ("STRATA_API_KEY" in os.environ and not os.environ["STRATA_API_KEY"].strip()) or \
             any((x == "--api-key" and i + 1 < len(supplied_args) and not supplied_args[i + 1].strip()) or
                 x.strip() == "--api-key=" for i, x in enumerate(supplied_args)):
@@ -12097,6 +12150,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         _autocorrect_shape_config(cfg)
     if cfg.get("tokenizer"):
         a.tokenizer = cfg["tokenizer"]
+    if a.tokenizer is None:                            # an omitted direct --tokenizer keeps the existing pack default
+        a.tokenizer = str(ROOT / "pack/full/tokenizer")
     tok = ByteTokenizer()
     tcfg = {}
     tpath = Path(a.tokenizer)
