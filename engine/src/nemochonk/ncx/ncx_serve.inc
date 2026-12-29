@@ -596,7 +596,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
     const bool conv_on = prefix_cache && conv_cache_mib > 0 && conv_cache_slots > 0;
     if (conv_on) {
         conv_cache_slots = std::max(1, conv_cache_slots);
-        conv_min_tokens = std::max(16, conv_min_tokens);
+        // Keep an explicit zero/small minimum: spill mode uses it to park every nonempty conversation.
         std::fprintf(stderr, "[ncx] serve: host-RAM conversation cache ON (%d MiB, %d slots, min %d tokens)\n",
                      conv_cache_mib, conv_cache_slots, conv_min_tokens);
     }

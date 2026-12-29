@@ -5813,6 +5813,7 @@ int main(int argc, char** argv) {
     int cpu_experts_arg = -1, prefix_cache_arg = 1, max_ckpts_arg = 12;
     strata::core::SessionCacheOptions cache_options;
     int conv_cache_mib_arg = -1, conv_cache_slots_arg = -1, conv_cache_min_tokens_arg = -1;  // P09: -1 = auto (40% of free RAM up to 8 GiB, smaller on UMA); --conversation-cache-mib 0 disables
+    bool conv_cache_min_free_mib_set = false;
     // Environment defaults for every NCX conversation-cache-*/conversation-spill-* switch.
     // CLI parsing below runs afterwards, so an explicit flag takes precedence.
     if (const char* v = std::getenv("NCX_CONVERSATION_CACHE_MIB")) conv_cache_mib_arg = std::atoi(v);
@@ -5830,7 +5831,10 @@ int main(int argc, char** argv) {
         cache_options.conversation_cache_disk_mib = mib > 0 ? (int)std::min(mib, 2147483647.0) : 0;
     }
     if (const char* v = std::getenv("NCX_CONVERSATION_CACHE_DISK_MIB")) cache_options.conversation_cache_disk_mib = std::atoi(v);
-    if (const char* v = std::getenv("NCX_CONVERSATION_CACHE_MIN_FREE_MIB")) cache_options.conversation_cache_min_free_mib = std::atoi(v);
+    if (const char* v = std::getenv("NCX_CONVERSATION_CACHE_MIN_FREE_MIB")) {
+        conv_cache_min_free_mib_set = true;
+        cache_options.conversation_cache_min_free_mib = std::atoi(v);
+    }
     if (const char* v = std::getenv("NCX_CONVERSATION_SPILL_DIR")) {
         cache_options.conversation_cache_dir = v;
         cache_options.spill_options = true;
@@ -5923,6 +5927,7 @@ int main(int argc, char** argv) {
         else if (a == "--conversation-cache-dir" || a == "--conversation-cache-disk-mib" ||
                  a == "--conversation-cache-min-free-mib" || a == "--conversation-spill-dir" ||
                  a == "--conversation-spill-mib" || a == "--conversation-spill-idle-s" || a == "--session-min-free-mib") {
+            if (a == "--conversation-cache-min-free-mib") conv_cache_min_free_mib_set = true;
             try {
                 cache_options.parse_cache_option(a, nx().c_str());
             } catch (const std::exception&) {
@@ -6159,7 +6164,9 @@ int main(int argc, char** argv) {
             ncx_trim_working_set();
             const double avail_b = ncx_host_avail_bytes();
             const int64_t avail_mib = (int64_t)(avail_b / 1048576.0);
-            const int64_t floor_mib = cache_options.use_spill() ? cache_options.conversation_cache_min_free_mib : (e.arch.integrated ? 4096 : 2048) + (e.vision_loaded_cpu ? 2048 : 0);
+            const int64_t floor_mib = (cache_options.use_spill() || conv_cache_min_free_mib_set)
+                ? cache_options.conversation_cache_min_free_mib
+                : (e.arch.integrated ? 4096 : 2048) + (e.vision_loaded_cpu ? 2048 : 0);
             const int64_t usable = avail_mib - floor_mib;
             int64_t mib = 0;
             if (usable > 0) {
