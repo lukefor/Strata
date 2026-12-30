@@ -214,7 +214,7 @@ static uint16_t rd16(const uint8_t* p) { uint16_t v; std::memcpy(&v, p, 2); retu
 #if defined(_WIN32)
 // P27 Windows parallel multi-handle reader: calling ReadFile concurrently on a single synchronous HANDLE
 // serializes inside the NT kernel file-object lock. Acquire an exclusive HANDLE per reader thread from
-// Pack::win_pool (opened with FILE_FLAG_SEQUENTIAL_SCAN) and return it on exit.
+// Pack::win_pool or win_pool2 (opened with FILE_FLAG_SEQUENTIAL_SCAN) and return it on exit.
 static bool win_pread_handle(HANDLE hf, void* dst, uint64_t off, uint64_t n) {
     uint8_t* d = (uint8_t*)dst;
     while (n > 0) {
@@ -235,36 +235,43 @@ struct WinHandleLease {
     const Pack* p;
     HANDLE hf = INVALID_HANDLE_VALUE;
     bool owned = false;
-    explicit WinHandleLease(const Pack* pack) : p(pack) {
+    bool second = false;
+    explicit WinHandleLease(const Pack* pack, bool second_drive) : p(pack), second(second_drive) {
+        std::mutex* mu = second ? &p->win_pool2_mu : &p->win_pool_mu;
+        std::vector<void*>* pool = second ? &p->win_pool2 : &p->win_pool;
         {
-            std::lock_guard<std::mutex> lk(p->win_pool_mu);
-            if (!p->win_pool.empty()) {
-                hf = (HANDLE)p->win_pool.back();
-                p->win_pool.pop_back();
+            std::lock_guard<std::mutex> lk(*mu);
+            if (!pool->empty()) {
+                hf = (HANDLE)pool->back();
+                pool->pop_back();
                 owned = true;
                 return;
             }
         }
-        HANDLE h = ::CreateFileA(p->path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+        const char* path = second ? p->path2.c_str() : p->path.c_str();
+        HANDLE h = ::CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
         if (h != INVALID_HANDLE_VALUE) {
             hf = h;
             owned = true;
         } else {
-            hf = (HANDLE)p->win_file;
+            hf = second ? (HANDLE)p->win_file2 : (HANDLE)p->win_file;
             owned = false;
         }
     }
     ~WinHandleLease() {
         if (owned && hf != INVALID_HANDLE_VALUE) {
-            std::lock_guard<std::mutex> lk(p->win_pool_mu);
-            p->win_pool.push_back((void*)hf);
+            std::mutex* mu = second ? &p->win_pool2_mu : &p->win_pool_mu;
+            std::vector<void*>* pool = second ? &p->win_pool2 : &p->win_pool;
+            std::lock_guard<std::mutex> lk(*mu);
+            pool->push_back((void*)hf);
         }
     }
 };
 
 bool Pack::pread_all(void* dst, uint64_t off, uint64_t n) const {
-    WinHandleLease lease(this);
+    const bool second = map2 && (read_turn.fetch_add(1, std::memory_order_relaxed) & 1u);
+    WinHandleLease lease(this, second);
     return win_pread_handle(lease.hf, dst, off, n);
 }
 static void* anon_alloc(uint64_t n) { return ::VirtualAlloc(nullptr, (SIZE_T)n, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE); }
@@ -276,9 +283,12 @@ static void* anon_alloc(uint64_t n) {
 }
 static void anon_free(void* p, uint64_t n) { if (p) munmap(p, (size_t)n); }
 bool Pack::pread_all(void* dst, uint64_t off, uint64_t n) const {
+    const bool second = map2 && (read_turn.fetch_add(1, std::memory_order_relaxed) & 1u);
+    const int use_fd = second ? fd2 : fd;
+    if (use_fd < 0) return false;
     uint8_t* d = (uint8_t*)dst;
     while (n > 0) {
-        ssize_t r = ::pread(fd, d, (size_t)std::min<uint64_t>(n, 1ull << 30), (off_t)off);
+        ssize_t r = ::pread(use_fd, d, (size_t)std::min<uint64_t>(n, 1ull << 30), (off_t)off);
         if (r <= 0) return false;
         d += r;
         off += (uint64_t)r;
@@ -290,7 +300,8 @@ bool Pack::pread_all(void* dst, uint64_t off, uint64_t n) const {
 
 bool Pack::pread_expert(const Expert& x, void* dst) const {
 #if defined(_WIN32)
-    WinHandleLease lease(this);
+    const bool second = map2 && (read_turn.fetch_add(1, std::memory_order_relaxed) & 1u);
+    WinHandleLease lease(this, second);
     if (!is_gguf) return win_pread_handle(lease.hf, dst, x.off, x.bytes);
     uint8_t* d = (uint8_t*)dst;
     if (!win_pread_handle(lease.hf, d, x.off, x.w1_raw_bytes)) return false;
@@ -350,6 +361,11 @@ void Pack::close() {
         for (void* h : win_pool) if (h) ::CloseHandle((HANDLE)h);
         win_pool.clear();
     }
+    {
+        std::lock_guard<std::mutex> lk(win_pool2_mu);
+        for (void* h : win_pool2) if (h) ::CloseHandle((HANDLE)h);
+        win_pool2.clear();
+    }
     if (map) ::UnmapViewOfFile(map);
     map = nullptr;
     if (win_map) ::CloseHandle((HANDLE)win_map);
@@ -361,6 +377,61 @@ void Pack::close() {
     map = nullptr;
     if (fd >= 0) ::close(fd);
     fd = -1;
+#endif
+#if defined(_WIN32)
+    if (map2) ::UnmapViewOfFile(map2);
+    map2 = nullptr;
+    if (win_map2) ::CloseHandle((HANDLE)win_map2);
+    win_map2 = nullptr;
+    if (win_file2) ::CloseHandle((HANDLE)win_file2);
+    win_file2 = nullptr;
+#else
+    if (map2) munmap((void*)map2, size2);
+    map2 = nullptr;
+    if (fd2 >= 0) ::close(fd2);
+    fd2 = -1;
+#endif
+    size2 = 0;
+    path2.clear();
+    read_turn.store(0, std::memory_order_relaxed);
+}
+
+// Open the mirrored path as a second read-only view.  A missing second SSD is
+// not fatal: the primary mapping remains the fallback for every read.
+bool Pack::open_secondary(const std::string& p) {
+#if defined(_WIN32)
+    HANDLE hf = ::CreateFileA(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return false;
+    win_file2 = hf;
+    LARGE_INTEGER li;
+    if (!::GetFileSizeEx(hf, &li) || li.QuadPart <= 0) return false;
+    size2 = (uint64_t)li.QuadPart;
+    HANDLE hm = ::CreateFileMappingA(hf, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!hm) return false;
+    win_map2 = hm;
+    void* m = ::MapViewOfFile(hm, FILE_MAP_READ, 0, 0, 0);
+    if (!m) return false;
+    map2 = (const uint8_t*)m;
+    path2 = p;
+    return true;
+#else
+    int f = ::open(p.c_str(), O_RDONLY);
+    if (f < 0) return false;
+    fd2 = f;
+    struct stat st;
+    if (::fstat(f, &st) != 0 || st.st_size <= 0) return false;
+    size2 = (uint64_t)st.st_size;
+    void* m = ::mmap(nullptr, (size_t)size2, PROT_READ, MAP_SHARED, f, 0);
+    if (m == MAP_FAILED) return false;
+    map2 = (const uint8_t*)m;
+    path2 = p;
+#if defined(POSIX_FADV_SEQUENTIAL)
+    ::posix_fadvise(f, 0, 0, POSIX_FADV_SEQUENTIAL);
+#elif defined(F_RDAHEAD)
+    (void)fcntl(f, F_RDAHEAD, 1);
+#endif
+    return true;
 #endif
 }
 
@@ -396,6 +467,8 @@ bool Pack::open(const std::string& p, std::string& err) {
     (void)fcntl(fd, F_RDAHEAD, 1);
 #endif
 #endif
+    const std::string second = model_drive_alternate(p);
+    if (!second.empty()) open_secondary(second);
     if (size >= 32 && std::memcmp(map, "GGUF", 4) == 0) {
         return open_gguf(err);
     }

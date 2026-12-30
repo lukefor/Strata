@@ -105,6 +105,7 @@ void print_usage() {
         "  strata-nemochonk --model DIR --port 8080 [--host 127.0.0.1] [options]\n\n"
         "Options:\n"
         "  --model PATH           HF safetensors directory OR GGUF file/directory (auto-detected, native Strata)\n"
+        "  --model-drive D:       Alternate model-file reads with the same path on drive D: (or STRATA_MODEL_DRIVE=D:)\n"
         "  --chat TEXT            User message formatted with Mistral v15 chat + reasoning template\n"
         "  --system TEXT          Optional system prompt for --chat\n"
         "  --reasoning EFFORT     low | high | max | none (default: low)\n"
@@ -782,6 +783,7 @@ int main(int argc, char** argv) {
         else if (a == "--host") http_cfg.host = nx();
         else if (a == "--served-model-name") http_cfg.served_model_name = nx();
         else if (a == "--model") opts.model_dir = nx();
+        else if (a == "--model-drive") ncx::set_model_drive(nx());
         else if (a == "--chat") chat_msg = nx();
         else if (a == "--system") system_msg = nx();
         else if (a == "--reasoning") reasoning_effort = nx();

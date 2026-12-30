@@ -5228,7 +5228,7 @@ void Engine::fetch_expert(int g, int slot, cudaStream_t cs) {
         } else {
             // cudaMemcpy accepts ordinary pageable and mapped PACK sources and performs its own driver staging.
             const uint8_t* src = home == HOME_PAGEABLE ? tier.h_pageable.data() + tier.pageable_off[(size_t)g]
-                                                       : pack.map + x.off;
+                                                       : pack.ptr(x.off);
             CK(cudaMemcpy(tier.d_pool + tier.slot_off[(size_t)slot], src, x.bytes, cudaMemcpyHostToDevice));
         }
         tier.fetch_bytes += x.bytes;
@@ -5731,13 +5731,13 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             const TierHome home = source_home(g);
             const uint8_t* slab = home == HOME_PINNED ? tier.h_pin + tier.pin_off[(size_t)g]
                                   : home == HOME_PAGEABLE ? tier.h_pageable.data() + tier.pageable_off[(size_t)g]
-                                                          : pack.map + x.off;
+                                                          : pack.ptr(x.off);
             if (home == HOME_PACK) {
                 ++tier.ssd_reads;
                 if (pack.is_gguf) {
                     // P13: GGUF stores w1 and w2 in separate tensors; prefetch both exact file ranges.
-                    ncx_prefetch_mmap(pack.map + x.off, x.w1_raw_bytes);
-                    ncx_prefetch_mmap(pack.map + x.w2_file_off, x.w2_raw_bytes);
+                    ncx_prefetch_mmap(pack.ptr(x.off), x.w1_raw_bytes);
+                    ncx_prefetch_mmap(pack.ptr(x.w2_file_off), x.w2_raw_bytes);
                 } else {
                     ncx_prefetch_mmap(slab, x.bytes);
                 }
@@ -5745,7 +5745,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             for (int p : by_e[(size_t)e]) {
                 ncx::NcxCpuExpertJob j;
                 j.slab = slab;
-                j.w2_ptr = (home == HOME_PACK && pack.is_gguf) ? (pack.map + x.w2_file_off) : nullptr;
+                j.w2_ptr = (home == HOME_PACK && pack.is_gguf) ? (pack.ptr(x.w2_file_off)) : nullptr;
                 j.w2off = h_tab_meta[(size_t)g].w2off;
                 j.c1 = h_tab_meta[(size_t)g].c1;
                 j.c2 = h_tab_meta[(size_t)g].c2;
@@ -7232,6 +7232,7 @@ int main(int argc, char** argv) {
         std::string a = argv[i];
         auto nx = [&]() { return std::string(i + 1 < argc ? argv[++i] : ""); };
         if (a == "--model" || a == "--info") model = nx();
+        else if (a == "--model-drive") ncx::set_model_drive(nx());
         else if (a == "--kv") {
             NcKvType parsed = NcKvType::BF16;
             if (i + 1 < argc && parse_kv_type_str(argv[i + 1], parsed)) {

@@ -3,7 +3,10 @@
 // Written against the REAL packs (nc-cuda lane): tensor names, formats and the Section 5 layout come
 // from the shipped Compact pack, not from the docs.
 #pragma once
+#include <atomic>
+#include <cctype>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -11,6 +14,36 @@
 #include <vector>
 
 namespace ncx {
+
+// Optional second SSD: --model-drive D: / STRATA_MODEL_DRIVE=D:.  The CLI setter
+// writes the process environment before any pack is opened, so explicit CLI values
+// take precedence over an existing environment value.  An empty value disables it.
+inline void set_model_drive(const std::string& value) {
+#if defined(_WIN32)
+    _putenv_s("STRATA_MODEL_DRIVE", value.c_str());
+#else
+    ::setenv("STRATA_MODEL_DRIVE", value.c_str(), 1);
+#endif
+}
+
+// Return the same path on the configured second drive, or an empty string when
+// the setting is absent/invalid or the path has no drive-letter prefix.  Only
+// the drive letter changes; the mirrored files must have identical contents.
+inline std::string model_drive_alternate(const std::string& p) {
+    const char* value = std::getenv("STRATA_MODEL_DRIVE");
+    if (!value || !*value) return {};
+    const std::string drive(value);
+    if (drive.size() < 2 || drive[1] != ':' ||
+        !std::isalpha(static_cast<unsigned char>(drive[0]))) return {};
+    if (p.size() < 3 || p[1] != ':' ||
+        (p[2] != '\\' && p[2] != '/') ||
+        !std::isalpha(static_cast<unsigned char>(p[0]))) return {};
+    const char second = static_cast<char>(std::toupper(static_cast<unsigned char>(drive[0])));
+    if (second == static_cast<char>(std::toupper(static_cast<unsigned char>(p[0])))) return {};
+    std::string alternate = p;
+    alternate[0] = second;
+    return alternate;
+}
 
 // ---- tiny JSON value (enough for the manifest, Section 5 header and prompt files) ----
 struct Json {
@@ -107,14 +140,20 @@ struct S5Record {
 };
 
 struct Pack {
-    std::string path;
+    std::string path, path2;  // path2 is the optional mirrored path on the second SSD
     const uint8_t* map = nullptr;
-    uint64_t size = 0;
-    int fd = -1;
+    const uint8_t* map2 = nullptr;
+    uint64_t size = 0, size2 = 0;
+    int fd = -1, fd2 = -1;
     void* win_file = nullptr;  // Windows: primary file HANDLE and mapping HANDLE (unused on POSIX)
     void* win_map = nullptr;
+    void* win_file2 = nullptr;
+    void* win_map2 = nullptr;
+    mutable std::atomic<unsigned> read_turn{0};  // simple alternating reads, never load balancing
     mutable std::mutex win_pool_mu;         // P27: per-thread exclusive Windows read HANDLE pool
     mutable std::vector<void*> win_pool;    // eliminates NT synchronous file-object lock contention across reader threads
+    mutable std::mutex win_pool2_mu;
+    mutable std::vector<void*> win_pool2;   // independent pool for the mirrored second-drive HANDLEs
     uint16_t profile = 0;
     uint64_t sec_off[6] = {}, sec_len[6] = {};
     std::string manifest_text;
@@ -131,6 +170,7 @@ struct Pack {
     uint64_t s5_x_off = 0;
 
     bool open(const std::string& p, std::string& err);
+    bool open_secondary(const std::string& p);
     void close();
     ~Pack() { close(); }
     const Tensor* find(const std::string& name) const {
@@ -141,10 +181,15 @@ struct Pack {
     uint8_t* sec1buf = nullptr;
     bool is_gguf = false;
     std::vector<std::vector<uint8_t>> synth_bufs;
+    const uint8_t* ptr(uint64_t off) const {
+        if (!map) return nullptr;
+        if (map2 && (read_turn.fetch_add(1, std::memory_order_relaxed) & 1u)) return map2 + off;
+        return map + off;
+    }
     const uint8_t* ptr(const Tensor& t) const {
         if (t.synth_idx >= 0) return synth_bufs[(size_t)t.synth_idx].data();
         if (sec1buf && t.off >= sec_off[1] && t.off + t.bytes <= sec_off[1] + sec_len[1]) return sec1buf + (t.off - sec_off[1]);
-        return map + t.off;
+        return ptr(t.off);
     }
     bool read_sec1(std::string& err, int threads = 4);
     void release_sec1();
